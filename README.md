@@ -1,0 +1,88 @@
+# relay
+
+Postgres ve [conveyor](../conveyor) üzerinde güvenilir webhook teslim servisi.
+Bir olayı abone olan her endpoint'e imzalı olarak ulaştırır. Alıcı yavaşsa,
+kapalıysa ya da hata veriyorsa artan aralıklarla yeniden dener, sonunda
+dead-letter'a alır. Her denemenin kaydını tutar.
+
+## Hızlı başlangıç (Windows + WSL Docker)
+
+```powershell
+wsl -d Ubuntu -- bash -lc 'cd /mnt/d/Personal/relay && docker compose up -d --wait'
+$env:DATABASE_URL = 'postgres://relay:relay@127.0.0.1:55433/relay?sslmode=disable'
+go run ./cmd/relay migrate
+go run ./cmd/relay endpoint add -url http://127.0.0.1:9000/hook -types order.paid
+go run ./cmd/relay receiver -secret whsec_... -fail 0.5      # ayrı terminal
+go run ./cmd/relay worker -schedule 1s,2s,4s                 # ayrı terminal
+go run ./cmd/relay send -type order.paid -data '{"order_id":1}' -key order-1-paid
+go run ./cmd/relay deliveries
+go run ./cmd/relay attempts 1
+```
+
+Testler (gerçek Postgres; `DATABASE_URL` yoksa entegrasyon testleri skip olur):
+
+```powershell
+go test -count=1 ./...
+wsl -d Ubuntu -- bash /mnt/d/Personal/relay/scripts/verify.sh   # gofmt + vet + race, Docker'da
+```
+
+## Nasıl çalışır
+
+- **Olay alma:** `Publish` olayı, abone olan her aktif endpoint için bir
+  teslimatı ve ilk deneme işini **tek transaction'da** yazar. Olay kaydedilip
+  işin kaybolması ya da tersi mümkün değildir.
+- **Idempotency:** Aynı idempotency anahtarıyla yapılan tekrar istek ilk olayı
+  döndürür ve yeni teslimat oluşturmaz. Aynı anahtar farklı içerikle gelirse
+  hata döner. Eşzamanlı isteklerde de yalnız tek olay oluşur.
+- **Deneme başına iş:** Her deneme ayrı bir conveyor işidir. İş, denemenin
+  sonucunu yazar ve gerekiyorsa sonraki denemeyi `RunAt` ile **aynı
+  transaction'da** kuyruğa ekler. Böylece backoff, kalıcı hata ayrımı ve
+  `Retry-After` relay'in kontrolündedir. conveyor'ın kendi retry'ı yalnız
+  altyapı hataları (DB bağlantısı, lease kaybı) için kullanılır.
+- **Tekrar çalışmaya karşı koruma:** Deneme kaydı yalnız teslimat hâlâ
+  `attempts = n-1` durumundaysa yazılır. Zaten kaydedilmiş bir deneme için
+  yeniden çalışan iş tekrar gönderim yapmaz. İş anahtarı
+  `delivery:<id>:<deneme>` aynı denemenin iki kez kuyruğa girmesini engeller.
+- **Retry politikası:** Varsayılan 5sn, 30sn, 2dk, 10dk, 30dk, 1sa, 3sa, 6sa
+  (±%20 jitter; toplam 9 deneme, yaklaşık 11 saat). Ağ hatası, zaman aşımı,
+  5xx, 408 ve 429 yeniden denenir. Diğer 4xx yanıtlar kalıcı kabul edilir ve
+  teslimat hemen dead-letter'a alınır. 3xx yönlendirmeler takip edilmez,
+  başarısız sayılır.
+
+## Teslim garantisi
+
+**At-least-once.** Alıcı 2xx döndürdükten sonra sonuç kaydedilemeden süreç
+çökerse aynı mesaj yeniden gönderilir. Alıcı `webhook-id` ile tekilleştirmelidir;
+bu değer bir olayın tüm denemelerinde aynıdır. **Sıralama garantisi yoktur.**
+Exactly-once iddiası yoktur.
+
+## İmza (Standard Webhooks)
+
+[Standard Webhooks](https://www.standardwebhooks.com) formatı kullanılır:
+
+```
+webhook-id:        evt_...
+webhook-timestamp: 1700000000          (deneme anı, unix saniye)
+webhook-signature: v1,<base64 HMAC-SHA256("id.timestamp.body")>
+```
+
+Secret `whsec_<base64>` biçimindedir. Rotasyon sırasında birden fazla imza
+boşlukla ayrılarak birlikte gönderilir. Spesifikasyonun test vektörü
+`signing` testlerindedir. Alıcı tarafı için `verify` paketi var:
+
+```go
+v, _ := verify.New(secret)               // varsayılan replay penceresi ±5 dk
+id, err := v.Verify(r.Header, rawBody)   // id ile tekilleştirin
+```
+
+Gövde Standard Webhooks zarfıdır: `{"type":…,"timestamp":…,"data":…}`.
+
+## Paketler
+
+| Paket | İş |
+|---|---|
+| `signing` | Secret üretme, imzalama, imza eşleştirme |
+| `verify` | Alıcı tarafı doğrulama + replay penceresi |
+| `store` | Şema, endpoint/olay/teslimat/deneme sorguları |
+| `delivery` | HTTP gönderici, retry politikası, conveyor işi, `Publish` |
+| `cmd/relay` | CLI: migrate, endpoint, send, deliveries, attempts, worker, receiver |

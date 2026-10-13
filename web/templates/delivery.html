@@ -1,0 +1,38 @@
+{{define "page"}}{{template "top" "Delivery"}}
+<p class="back"><a href="/">← all deliveries</a></p>
+{{template "flash" .Flash}}
+{{template "live" .Live}}
+<section><h2 class="section">Payload</h2>
+<p class="muted">The signed body. Every attempt sends exactly these bytes, with a fresh timestamp and signature.</p>
+<pre class="payload">{{.Body}}</pre></section>
+{{template "bottom"}}{{end}}
+
+{{define "live"}}<section id="live" {{if .Pending}}hx-get="/deliveries/{{.Target.Delivery.ID}}/live" hx-trigger="every 1s" hx-swap="outerHTML"{{end}}>
+{{with .Target}}<header class="delivery-head"><h1>Delivery #{{.Delivery.ID}}</h1><span class="badge" data-state="{{.Delivery.State}}">{{.Delivery.State}}</span></header>
+<dl class="facts">
+<dt>Event</dt><dd><span class="mono">{{.Event.PublicID}}</span> · <span class="mono">{{.Event.Type}}</span></dd>
+<dt>Endpoint</dt><dd><span class="muted">#{{.Endpoint.ID}}</span> <span class="mono">{{.Endpoint.URL}}</span>{{if not .Endpoint.Active}} <span class="badge" data-state="disabled">disabled</span>{{end}}</dd>
+<dt>Created</dt><dd><time datetime="{{stamp .Delivery.CreatedAt}}">{{clock .Delivery.CreatedAt}}</time></dd>
+</dl>{{end}}
+
+{{if .Pending}}
+{{if eq .Circuit "open"}}<p class="note" data-kind="warn">The endpoint's circuit is open: it failed {{.Target.Endpoint.ConsecutiveFailures}} times in a row. Attempts wait without using the retry budget; one probe goes out {{until .Target.Endpoint.CircuitOpenUntil}}.</p>
+{{else if eq .Circuit "half-open"}}<p class="note" data-kind="warn">The circuit is half-open: a single probe request decides whether the endpoint is healthy again.</p>{{end}}
+{{else if eq .Target.Delivery.State "dead"}}
+<div class="note" data-kind="error"><p>Gave up: {{with .Target.Delivery.LastError}}{{.}}{{end}}. Fix the receiver, then send it again. The retry budget starts over and the history stays.</p>
+<form method="post" action="/deliveries/{{.Target.Delivery.ID}}/resend"><button class="button" type="submit">Resend</button></form></div>
+{{end}}
+
+<h2 class="section">Timeline</h2>
+<ol class="timeline">
+{{range .Attempts}}{{if .AfterResend}}<li class="marker">Manual resend · fresh retry budget</li>{{end}}
+<li data-outcome="{{.Outcome}}">
+<div class="when"><time datetime="{{stamp .StartedAt}}">{{clock .StartedAt}}</time><span class="muted">waited {{dur .Waited}}</span></div>
+<div class="what"><p><strong>Attempt {{.Attempt.Attempt}}</strong> <span class="muted">{{.N}} of {{$.MaxAttempts}}</span> · {{if .StatusCode}}HTTP {{.StatusCode}}{{else}}no response{{end}} · {{dur .Duration}} <span class="badge" data-state="{{.Outcome}}">{{.Outcome}}</span>{{if .Probe}} <span class="badge" data-state="probe" title="The single request let through after the circuit cooldown">circuit probe</span>{{end}}</p>
+{{if .Error}}<p class="err">{{.Error}}</p>{{end}}
+{{if .Response}}<pre class="response">{{.Response}}</pre>{{end}}</div>
+</li>{{else}}<li class="muted">No attempts yet.</li>{{end}}
+{{if and .Pending .Target.Delivery.NextAttemptAt}}<li class="next"><div class="when"><time>{{clock .Target.Delivery.NextAttemptAt}}</time></div><div class="what"><p>Next attempt {{until .Target.Delivery.NextAttemptAt}}</p></div></li>
+{{else if .Pending}}<li class="next"><div class="when"></div><div class="what"><p>First attempt is queued.</p></div></li>{{end}}
+</ol>
+</section>{{end}}

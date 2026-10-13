@@ -1,0 +1,58 @@
+{{define "page"}}{{template "top" "Deliveries"}}
+<section class="intro"><h1>Webhook deliveries</h1>
+<p>Every event fans out to its subscribed endpoints. Failed attempts retry with backoff, then dead-letter. This page refreshes every two seconds.</p></section>
+{{template "flash" .Flash}}
+<div class="forms">
+<form class="card" method="post" action="/events">
+<h2>Send an event</h2>
+<label>Type <input name="type" value="{{.Event.Type}}" required maxlength="200"></label>
+<label>Data (JSON) <textarea name="data" rows="3" spellcheck="false">{{.Event.Data}}</textarea></label>
+<label>Idempotency key <span class="muted">optional</span> <input name="key" value="{{.Event.Key}}" maxlength="255"></label>
+<button class="button" type="submit">Publish</button>
+</form>
+<form class="card" method="post" action="/endpoints">
+<h2>Add an endpoint</h2>
+<label>URL <input name="url" type="url" placeholder="http://127.0.0.1:9000/hook" required></label>
+<label>Event types <span class="muted">comma-separated, * for all</span> <input name="types" value="*" required></label>
+<button class="button" type="submit">Add endpoint</button>
+<p class="muted">The secret is shown once after adding or rotating.</p>
+</form>
+</div>
+{{template "live" .Live}}
+{{template "bottom"}}{{end}}
+
+{{define "live"}}<section id="live" hx-get="/live{{if .State}}?state={{.State}}{{end}}" hx-trigger="every 2s" hx-swap="outerHTML">
+<h2 class="section">Endpoints</h2>
+<div class="scroll"><table class="list">
+<thead><tr><th>Endpoint</th><th>Types</th><th>Health</th><th>Secret</th><th></th></tr></thead>
+<tbody>{{range .Endpoints}}<tr>
+<td><span class="muted">#{{.ID}}</span> <span class="mono">{{.URL}}</span></td>
+<td class="mono">{{join .EventTypes ", "}}</td>
+<td>{{if .Active}}<span class="badge" data-state="circuit-{{.Circuit}}">circuit {{.Circuit}}</span>{{else}}<span class="badge" data-state="disabled">disabled</span>{{end}}
+{{if .ConsecutiveFailures}}<span class="muted">{{.ConsecutiveFailures}} failed in a row</span>{{end}}
+{{if eq .Circuit "open"}}<span class="muted">· probe {{until .CircuitOpenUntil}}</span>{{end}}</td>
+<td><span class="mono">{{mask .Secret}}</span>{{if .Rotating}} <span class="muted">· old secret signs {{until .PreviousExpiresAt}}</span>{{end}}</td>
+<td class="actions">
+<form method="post" action="/endpoints/{{.ID}}/active"><input type="hidden" name="active" value="{{not .Active}}"><button class="link" type="submit">{{if .Active}}Disable{{else}}Enable{{end}}</button></form>
+<form method="post" action="/endpoints/{{.ID}}/rotate"><input type="hidden" name="grace" value="86400"><button class="link" type="submit" title="Both secrets sign for 24 hours">Rotate</button></form>
+<form method="post" action="/endpoints/{{.ID}}/rotate"><input type="hidden" name="grace" value="0"><button class="link" type="submit" title="The old secret stops signing at once">Rotate now</button></form>
+</td></tr>{{else}}<tr><td colspan="5" class="muted">No endpoints yet. Add one above.</td></tr>{{end}}</tbody>
+</table></div>
+
+<h2 class="section">Deliveries <span class="muted">latest 25</span></h2>
+<nav class="tabs">
+<a href="/" {{if not .State}}aria-current="page"{{end}}>all</a>
+{{range $s := states}}<a href="/?state={{$s}}" {{if eq $.State $s}}aria-current="page"{{end}}>{{$s}} <span class="count">{{index $.Counts $s}}</span></a>{{end}}
+</nav>
+<div class="scroll"><table class="list">
+<thead><tr><th>Delivery</th><th>Event</th><th>Endpoint</th><th>State</th><th>Attempts</th><th>Next / last error</th></tr></thead>
+<tbody>{{range .Deliveries}}<tr>
+<td><a class="mono" href="/deliveries/{{.ID}}">#{{.ID}}</a></td>
+<td><span class="mono">{{.EventType}}</span></td>
+<td class="mono">#{{.EndpointID}}</td>
+<td><span class="badge" data-state="{{.State}}">{{.State}}</span></td>
+<td>{{.Attempts}}</td>
+<td>{{if and (eq .State "pending") .NextAttemptAt}}next {{until .NextAttemptAt}}{{if .LastError}} · {{end}}{{end}}{{with .LastError}}<span class="err">{{.}}</span>{{end}}</td>
+</tr>{{else}}<tr><td colspan="6" class="muted">No deliveries{{if .State}} in this state{{end}}.</td></tr>{{end}}</tbody>
+</table></div>
+</section>{{end}}

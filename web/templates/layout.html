@@ -1,0 +1,23 @@
+{{define "top"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.}} · relay</title>
+<link rel="icon" href="/static/favicon.svg">
+<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false}'>
+<link rel="stylesheet" href="/static/relay.css">
+<script src="/static/htmx.min.js" defer></script>
+</head>
+<body hx-boost="true">
+<header class="wrap top"><a class="brand" href="/">relay<span>/dashboard</span></a><nav><a href="/">deliveries</a></nav></header>
+<main class="wrap">{{end}}
+
+{{define "bottom"}}</main>
+<footer class="wrap foot"><p class="muted">At-least-once delivery, no ordering guarantee. Receivers deduplicate by <span class="mono">webhook-id</span>. Times are UTC.</p></footer>
+</body></html>{{end}}
+
+{{define "flash"}}{{with .}}<div class="flash" role="status" {{if .Error}}data-kind="error"{{end}}>
+<p>{{.Message}}</p>
+{{if .Secret}}<p><span class="muted">Signing secret</span> <code class="secret">{{.Secret}}</code></p>{{end}}
+{{if .Links}}<p>{{range $i, $l := .Links}}{{if $i}} · {{end}}<a href="{{$l.Href}}">{{$l.Text}}</a>{{end}}</p>{{end}}
+</div>{{end}}{{end}}

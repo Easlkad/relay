@@ -10,14 +10,20 @@ dead-letter'a alır. Her denemenin kaydını tutar.
 ```powershell
 wsl -d Ubuntu -- bash -lc 'cd /mnt/d/Personal/relay && docker compose up -d --wait'
 $env:DATABASE_URL = 'postgres://relay:relay@127.0.0.1:55433/relay?sslmode=disable'
-go run ./cmd/relay migrate
-go run ./cmd/relay endpoint add -url http://127.0.0.1:9000/hook -types order.paid
-go run ./cmd/relay receiver -secret whsec_... -fail 0.5      # ayrı terminal
-go run ./cmd/relay worker -schedule 1s,2s,4s                 # ayrı terminal
-go run ./cmd/relay send -type order.paid -data '{"order_id":1}' -key order-1-paid
-go run ./cmd/relay deliveries
-go run ./cmd/relay attempts 1
+$env:RELAY_API_KEY = 'dev'
+go run ./cmd/relay serve -schedule 1s,2s,4s -breaker 3 -cooldown 5s   # worker + API + dashboard
 ```
+
+Dashboard: <http://127.0.0.1:8084>. Buradan endpoint eklenebilir, olay
+gönderilebilir, teslimatların zaman çizelgesi canlı izlenebilir. Endpoint
+ekledikten sonra gösterilen secret ile test alıcısını başlatın:
+
+```powershell
+go run ./cmd/relay receiver -secret whsec_... -fail 0.5     # ayrı terminal
+```
+
+CLI de aynı işleri yapar: `endpoint add|list|rotate|enable|disable`, `send`,
+`deliveries`, `attempts`, `resend`, `worker` (yalnız worker), `migrate`.
 
 Testler (gerçek Postgres; `DATABASE_URL` yoksa entegrasyon testleri skip olur):
 
@@ -25,6 +31,32 @@ Testler (gerçek Postgres; `DATABASE_URL` yoksa entegrasyon testleri skip olur):
 go test -count=1 ./...
 wsl -d Ubuntu -- bash /mnt/d/Personal/relay/scripts/verify.sh   # gofmt + vet + race, Docker'da
 ```
+
+## HTTP API
+
+Tüm istekler `Authorization: Bearer $RELAY_API_KEY` ister. Anahtar
+tanımlı değilse API kapalıdır (503).
+
+| İstek | İş |
+|---|---|
+| `POST /api/events` | `{"type","data"}`; `Idempotency-Key` başlığı. Yeni olay 201, tekrar 200 + `Idempotent-Replayed: true`, farklı içerikle aynı anahtar 409 |
+| `GET /api/events/{evt_id}` | Olay, imzalanan gövde ve teslimatları |
+| `POST /api/endpoints` | `{"url","event_types"}`; secret yalnız bu yanıtta döner |
+| `GET /api/endpoints` | Endpoint'ler, circuit durumu, rotasyon bitişi (secret yok) |
+| `PATCH /api/endpoints/{id}` | `{"active": false}` |
+| `POST /api/endpoints/{id}/rotate` | `{"grace_seconds": 86400}` (varsayılan 24 sa, 0 = eskisi hemen düşer); yeni secret döner |
+| `GET /api/deliveries?state=&endpoint_id=&limit=` | Son teslimatlar |
+| `GET /api/deliveries/{id}` | Teslimat + deneme geçmişi |
+| `POST /api/deliveries/{id}/resend` | Dead teslimatı yeniden kuyruğa alır (202); değilse 409 |
+
+```powershell
+curl.exe -H "Authorization: Bearer dev" -H "Idempotency-Key: order-1-paid" `
+  -d '{"type":"order.paid","data":{"order_id":1}}' http://127.0.0.1:8084/api/events
+```
+
+Dashboard'da giriş yok; yalnız güvenilir ağda açın. Formlar cross-origin
+POST'a karşı korunur (`http.CrossOriginProtection`), sayfalar katı CSP ile
+sunulur.
 
 ## Nasıl çalışır
 
@@ -48,6 +80,21 @@ wsl -d Ubuntu -- bash /mnt/d/Personal/relay/scripts/verify.sh   # gofmt + vet + 
   5xx, 408 ve 429 yeniden denenir. Diğer 4xx yanıtlar kalıcı kabul edilir ve
   teslimat hemen dead-letter'a alınır. 3xx yönlendirmeler takip edilmez,
   başarısız sayılır.
+- **Elle yeniden gönderme:** Dead bir teslimat `pending`'e döner,
+  `budget_start` o anki deneme sayısına çekilir. Retry politikası bu noktadan
+  sonraki denemelere yeniden tam uygulanır. Deneme numaraları kaldığı yerden
+  artar ve geçmiş korunur. Pasif endpoint'e yeniden gönderim reddedilir.
+- **Circuit breaker:** Bir endpoint'te art arda 5 istek başarısız olursa
+  devre 30 sn açılır. Açıkken gelen denemeler **deneme harcamadan**
+  ertelenir. Süre dolunca devre yarı açık olur ve tek bir deneme probe
+  hakkını atomik olarak alır (kira: zaman aşımı + 1 sn). Probe başarılı olursa
+  devre kapanır, başarısız olursa bekleme ikiye katlanır (en çok 10 dk). Devre
+  açılmadan önce yola çıkmış isteklerin hataları devreyi uzatmaz. Bekleyen
+  denemelere jitter eklenir.
+- **Reconciler:** Altyapı hataları yüzünden conveyor bir işi 5 denemeden sonra
+  bırakırsa teslimat sonsuza kadar `pending` kalabilir. Dakikada bir çalışan
+  periyodik iş, deneme zamanını 10 dk'dan fazla geçmiş ve canlı işi olmayan
+  teslimatları yeniden kuyruğa alır.
 
 ## Teslim garantisi
 
@@ -66,8 +113,10 @@ webhook-timestamp: 1700000000          (deneme anı, unix saniye)
 webhook-signature: v1,<base64 HMAC-SHA256("id.timestamp.body")>
 ```
 
-Secret `whsec_<base64>` biçimindedir. Rotasyon sırasında birden fazla imza
-boşlukla ayrılarak birlikte gönderilir. Spesifikasyonun test vektörü
+Secret `whsec_<base64>` biçimindedir. Rotasyonda eski secret geçiş süresi
+boyunca (varsayılan 24 sa) imzalamaya devam eder; iki imza
+boşlukla ayrılarak birlikte gönderilir, alıcı hangisini tutuyorsa onunla
+doğrular. Spesifikasyonun test vektörü
 `signing` testlerindedir. Alıcı tarafı için `verify` paketi var:
 
 ```go
@@ -84,5 +133,8 @@ Gövde Standard Webhooks zarfıdır: `{"type":…,"timestamp":…,"data":…}`.
 | `signing` | Secret üretme, imzalama, imza eşleştirme |
 | `verify` | Alıcı tarafı doğrulama + replay penceresi |
 | `store` | Şema, endpoint/olay/teslimat/deneme sorguları |
-| `delivery` | HTTP gönderici, retry politikası, conveyor işi, `Publish` |
-| `cmd/relay` | CLI: migrate, endpoint, send, deliveries, attempts, worker, receiver |
+| `delivery` | HTTP gönderici, retry politikası, circuit breaker, conveyor işleri, `Publish`, `Resend`, reconciler |
+| `api` | JSON API (Bearer anahtar) |
+| `web` | htmx dashboard (html/template, gömülü statik dosyalar) |
+| `internal/testdb` | Testler için geçici Postgres şeması |
+| `cmd/relay` | CLI: serve, worker, migrate, endpoint, send, deliveries, attempts, resend, receiver |

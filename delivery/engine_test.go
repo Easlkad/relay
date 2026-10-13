@@ -76,12 +76,16 @@ func fastPolicy(retries int) Policy {
 	return p
 }
 
-func testEngine(t *testing.T, pool *pgxpool.Pool, p Policy) *Engine {
+func testEngine(t *testing.T, pool *pgxpool.Pool, p Policy, options ...func(*Config)) *Engine {
 	t.Helper()
-	e, err := New(pool, store.New(pool), Config{Policy: p, Logger: quiet,
+	cfg := Config{Policy: p, Logger: quiet, ReconcileAfter: -1,
 		Conveyor: conveyor.Config{PollInterval: 5 * time.Millisecond, RetryBase: 10 * time.Millisecond, RetryMax: 40 * time.Millisecond,
 			// Scheduled retries become runnable on the maintenance tick.
-			RescueInterval: 10 * time.Millisecond}})
+			RescueInterval: 10 * time.Millisecond}}
+	for _, o := range options {
+		o(&cfg)
+	}
+	e, err := New(pool, store.New(pool), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

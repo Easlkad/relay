@@ -79,9 +79,15 @@ func (s *Sender) Send(ctx context.Context, t *store.Target, timeout time.Duratio
 }
 
 func (s *Sender) send(ctx context.Context, t *store.Target, timeout time.Duration, now time.Time) Result {
-	key, err := signing.ParseSecret(t.Endpoint.Secret)
-	if err != nil {
-		return Result{Err: err}
+	// During a secret rotation both secrets sign, so receivers holding
+	// either one accept the delivery.
+	var keys [][]byte
+	for _, secret := range t.Endpoint.SigningSecrets(now) {
+		key, err := signing.ParseSecret(secret)
+		if err != nil {
+			return Result{Err: err}
+		}
+		keys = append(keys, key)
 	}
 	if timeout > 0 {
 		var cancel context.CancelFunc
@@ -94,7 +100,7 @@ func (s *Sender) send(ctx context.Context, t *store.Target, timeout time.Duratio
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", s.UserAgent)
-	signing.SetHeaders(req.Header, [][]byte{key}, t.Event.PublicID, now, t.Event.Body)
+	signing.SetHeaders(req.Header, keys, t.Event.PublicID, now, t.Event.Body)
 	resp, err := s.Client.Do(req)
 	if err != nil {
 		return Result{Err: err}

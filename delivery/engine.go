@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"time"
 
 	"conveyor"
@@ -22,7 +23,17 @@ const (
 	// jobAttempts bounds conveyor retries of one delivery attempt that failed
 	// before its result could be recorded (database errors, lost lease).
 	jobAttempts = 5
+	// probeMargin is added to the HTTP timeout for a probe's lease.
+	probeMargin = time.Second
 )
+
+// DefaultBreaker opens a circuit after five failures in a row for 30s,
+// doubling up to ten minutes while probes keep failing.
+var DefaultBreaker = store.Breaker{Threshold: 5, Cooldown: 30 * time.Second, MaxCooldown: 10 * time.Minute}
+
+// DefaultReconcileAfter is how long a pending delivery may sit past its
+// attempt time without a live job before it is enqueued again.
+const DefaultReconcileAfter = 10 * time.Minute
 
 type deliverArgs struct {
 	DeliveryID int64 `json:"delivery_id"`
@@ -31,23 +42,35 @@ type deliverArgs struct {
 
 func (deliverArgs) Kind() string { return "relay.deliver" }
 
+type reconcileArgs struct{}
+
+func (reconcileArgs) Kind() string { return "relay.reconcile" }
+
 type Config struct {
-	Policy      Policy // zero value uses DefaultPolicy
-	Queue       string
-	Concurrency int
-	Sender      *Sender
-	Logger      *slog.Logger
+	Policy Policy // zero value uses DefaultPolicy
+	// Breaker zero value uses DefaultBreaker; a negative Threshold disables it.
+	Breaker store.Breaker
+	// ReconcileAfter zero uses DefaultReconcileAfter; negative disables the
+	// periodic reconciliation.
+	ReconcileAfter time.Duration
+	Queue          string
+	Concurrency    int
+	Sender         *Sender
+	Logger         *slog.Logger
 	// Conveyor tunes the job client; its Queues and Logger are set by relay.
 	Conveyor conveyor.Config
 }
 
 type Engine struct {
-	store  *store.Store
-	client *conveyor.Client
-	sender *Sender
-	policy Policy
-	queue  string
-	logger *slog.Logger
+	pool           *pgxpool.Pool
+	store          *store.Store
+	client         *conveyor.Client
+	sender         *Sender
+	policy         Policy
+	breaker        store.Breaker
+	reconcileAfter time.Duration
+	queue          string
+	logger         *slog.Logger
 }
 
 // Migrate creates conveyor's and relay's tables in the pool's schema. They
@@ -60,13 +83,23 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 func New(pool *pgxpool.Pool, st *store.Store, cfg Config) (*Engine, error) {
-	e := &Engine{store: st, sender: cfg.Sender, policy: cfg.Policy, queue: cfg.Queue, logger: cfg.Logger}
+	e := &Engine{pool: pool, store: st, sender: cfg.Sender, policy: cfg.Policy, breaker: cfg.Breaker,
+		reconcileAfter: cfg.ReconcileAfter, queue: cfg.Queue, logger: cfg.Logger}
 	// A nil schedule means the default; an empty one means a single attempt.
 	if e.policy.Schedule == nil {
 		e.policy.Schedule, e.policy.Jitter = DefaultPolicy.Schedule, DefaultPolicy.Jitter
 	}
 	if e.policy.Timeout <= 0 {
 		e.policy.Timeout = DefaultPolicy.Timeout
+	}
+	if e.breaker == (store.Breaker{}) {
+		e.breaker = DefaultBreaker
+	}
+	if e.breaker.Threshold > 0 && (e.breaker.Cooldown <= 0 || e.breaker.MaxCooldown < e.breaker.Cooldown) {
+		return nil, errors.New("delivery: breaker needs a positive cooldown no longer than its maximum")
+	}
+	if e.reconcileAfter == 0 {
+		e.reconcileAfter = DefaultReconcileAfter
 	}
 	if e.queue == "" {
 		e.queue = DefaultQueue
@@ -82,6 +115,9 @@ func New(pool *pgxpool.Pool, st *store.Store, cfg Config) (*Engine, error) {
 	}
 	var workers conveyor.Workers
 	if err := conveyor.Register(&workers, e.deliver); err != nil {
+		return nil, err
+	}
+	if err := conveyor.Register(&workers, e.reconcileJob); err != nil {
 		return nil, err
 	}
 	cc := cfg.Conveyor
@@ -105,20 +141,37 @@ func New(pool *pgxpool.Pool, st *store.Store, cfg Config) (*Engine, error) {
 }
 
 // Run processes deliveries until ctx is cancelled.
-func (e *Engine) Run(ctx context.Context) error { return e.client.Run(ctx) }
+func (e *Engine) Run(ctx context.Context) error {
+	if e.reconcileAfter > 0 {
+		if err := e.client.UpsertPeriodic(ctx, conveyor.PeriodicJob{Name: "relay.reconcile", Spec: "@every 1m",
+			Args: reconcileArgs{}, Options: conveyor.EnqueueOptions{Queue: e.queue, MaxAttempts: 3}}); err != nil {
+			return err
+		}
+	}
+	return e.client.Run(ctx)
+}
 
 // Publish stores an event and enqueues its first delivery attempts atomically.
 func (e *Engine) Publish(ctx context.Context, in store.NewEvent) (*store.Event, []store.Delivery, bool, error) {
 	return e.store.CreateEvent(ctx, in, func(ctx context.Context, tx pgx.Tx, d store.Delivery) error {
-		return e.enqueue(ctx, tx, d.ID, 1, time.Time{})
+		return e.enqueue(ctx, tx, d.ID, 1, time.Time{}, "")
 	})
 }
 
-func (e *Engine) enqueue(ctx context.Context, tx pgx.Tx, deliveryID int64, attempt int, at time.Time) error {
-	// The key makes a second enqueue of the same attempt return the first job.
+// Resend puts a dead delivery back in the queue with a fresh retry budget.
+func (e *Engine) Resend(ctx context.Context, deliveryID int64) (*store.Delivery, error) {
+	return e.store.Resend(ctx, deliveryID, func(ctx context.Context, tx pgx.Tx, attempt int) error {
+		return e.enqueue(ctx, tx, deliveryID, attempt, time.Time{}, "")
+	})
+}
+
+// enqueue schedules attempt n of a delivery. The unique key makes a second
+// enqueue of the same attempt return the first job; suffix distinguishes the
+// extra jobs of an attempt that was deferred or lost.
+func (e *Engine) enqueue(ctx context.Context, tx pgx.Tx, deliveryID int64, attempt int, at time.Time, suffix string) error {
 	_, err := e.client.EnqueueTx(ctx, tx, deliverArgs{DeliveryID: deliveryID, Attempt: attempt}, conveyor.EnqueueOptions{
 		Queue: e.queue, MaxAttempts: jobAttempts, RunAt: at,
-		UniqueKey: fmt.Sprintf("delivery:%d:%d", deliveryID, attempt),
+		UniqueKey: fmt.Sprintf("delivery:%d:%d%s", deliveryID, attempt, suffix),
 	})
 	return err
 }
@@ -132,35 +185,109 @@ func (e *Engine) deliver(ctx context.Context, j *conveyor.TypedJob[deliverArgs])
 	if err != nil {
 		return err
 	}
+	d := t.Delivery
 	// A rerun of an attempt that was already recorded must not send again.
-	if t.Delivery.State != store.StatePending || t.Delivery.Attempts != args.Attempt-1 {
+	if d.State != store.StatePending || d.Attempts != args.Attempt-1 {
 		return nil
 	}
-	a := store.Attempt{DeliveryID: args.DeliveryID, Attempt: args.Attempt, StartedAt: time.Now(), Outcome: store.OutcomeRetry}
+	// The retry policy counts the attempts since the last manual resend.
+	n := args.Attempt - d.BudgetStart
+	a := store.Attempt{DeliveryID: d.ID, Attempt: args.Attempt, StartedAt: time.Now(), Outcome: store.OutcomeRetry,
+		AfterResend: d.BudgetStart > 0 && n == 1}
 	var next time.Time
 	if !t.Endpoint.Active {
 		a.Error, a.Outcome = "endpoint disabled", store.OutcomeDead
 	} else {
+		ok, probe, retryAt, err := e.store.Admit(ctx, t.Endpoint.ID, e.policy.Timeout+probeMargin)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return e.postpone(ctx, j, retryAt)
+		}
+		a.EndpointID, a.Probe, a.StartedAt = t.Endpoint.ID, probe, time.Now()
 		r := e.sender.Send(ctx, t, e.policy.Timeout)
 		a.Duration, a.StatusCode, a.Error, a.Response = r.Duration, r.StatusCode, r.ErrorText(), r.Response
 		switch {
 		case r.Success():
 			a.Outcome = store.OutcomeSuccess
-		case r.Permanent() || args.Attempt >= e.policy.MaxAttempts():
+		case r.Permanent() || n >= e.policy.MaxAttempts():
 			a.Outcome = store.OutcomeDead
 		default:
-			next = time.Now().Add(e.policy.Delay(args.Attempt, r.RetryAfter))
+			next = time.Now().Add(e.policy.Delay(n, r.RetryAfter))
 		}
 	}
-	recorded, err := e.store.RecordAttempt(ctx, a, next, func(ctx context.Context, tx pgx.Tx) error {
-		return e.enqueue(ctx, tx, args.DeliveryID, args.Attempt+1, next)
+	recorded, err := e.store.RecordAttempt(ctx, a, next, e.breaker, func(ctx context.Context, tx pgx.Tx) error {
+		return e.enqueue(ctx, tx, d.ID, args.Attempt+1, next, "")
 	})
 	if err != nil {
 		return err
 	}
 	if recorded {
-		e.logger.Info("delivery attempt", "delivery", args.DeliveryID, "attempt", args.Attempt,
-			"status", a.StatusCode, "outcome", a.Outcome, "error", a.Error)
+		e.logger.Info("delivery attempt", "delivery", d.ID, "attempt", args.Attempt,
+			"status", a.StatusCode, "outcome", a.Outcome, "probe", a.Probe, "error", a.Error)
 	}
 	return nil
+}
+
+// postpone moves the attempt past an open circuit without spending it. The
+// new job's key derives from this job, so a rerun does not add another.
+// Jitter keeps the deferred attempts of one endpoint from all firing at once.
+func (e *Engine) postpone(ctx context.Context, j *conveyor.TypedJob[deliverArgs], at time.Time) error {
+	if wait := time.Until(at); wait > 0 {
+		at = at.Add(time.Duration(rand.Int64N(int64(wait/5) + 1)))
+	}
+	args := j.Args
+	_, err := e.store.DeferAttempt(ctx, args.DeliveryID, args.Attempt, at, func(ctx context.Context, tx pgx.Tx) error {
+		return e.enqueue(ctx, tx, args.DeliveryID, args.Attempt, at, fmt.Sprintf(":defer:%d", j.ID))
+	})
+	return err
+}
+
+func (e *Engine) reconcileJob(ctx context.Context, j *conveyor.TypedJob[reconcileArgs]) error {
+	n, err := e.Reconcile(ctx, e.reconcileAfter, j.ID)
+	if n > 0 {
+		e.logger.Warn("re-enqueued deliveries without a job", "count", n)
+	}
+	return err
+}
+
+// Reconcile enqueues again the pending deliveries whose attempt is overdue by
+// more than olderThan and that have no live job. That happens when conveyor
+// discards a job after repeated infrastructure failures. token makes the new
+// jobs' keys unique to this run; a repeated run with one token adds nothing.
+func (e *Engine) Reconcile(ctx context.Context, olderThan time.Duration, token int64) (int, error) {
+	rows, err := e.pool.Query(ctx, `SELECT d.id, d.attempts FROM relay_deliveries d
+ WHERE d.state='pending' AND coalesce(d.next_attempt_at, d.created_at) < now() - make_interval(secs => $1::float8)
+ AND NOT EXISTS (SELECT 1 FROM conveyor_jobs j WHERE j.kind=$2 AND (j.args->>'delivery_id')::bigint = d.id
+  AND j.state IN ('scheduled', 'available', 'running', 'retryable'))
+ ORDER BY d.id LIMIT 100`, olderThan.Seconds(), deliverArgs{}.Kind())
+	if err != nil {
+		return 0, err
+	}
+	type lost struct {
+		id       int64
+		attempts int
+	}
+	found, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (lost, error) {
+		var l lost
+		return l, row.Scan(&l.id, &l.attempts)
+	})
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, l := range found {
+		now := time.Now()
+		ok, err := e.store.DeferAttempt(ctx, l.id, l.attempts+1, now, func(ctx context.Context, tx pgx.Tx) error {
+			return e.enqueue(ctx, tx, l.id, l.attempts+1, now, fmt.Sprintf(":reconcile:%d", token))
+		})
+		if err != nil {
+			return n, err
+		}
+		if ok {
+			n++
+		}
+	}
+	return n, nil
 }

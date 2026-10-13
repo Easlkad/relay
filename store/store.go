@@ -12,6 +12,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -43,6 +45,7 @@ var (
 	ErrEndpointDisabled    = errors.New("store: endpoint is disabled")
 	ErrIdempotencyConflict = errors.New("store: idempotency key reused with a different request")
 	ErrInvalidEvent        = errors.New("store: event type is required and data must be valid JSON")
+	ErrInvalidEndpoint     = errors.New("store: endpoint needs an absolute http(s) URL and 1-50 event types")
 )
 
 type Endpoint struct {
@@ -198,16 +201,18 @@ func scanEndpoint(row pgx.Row) (*Endpoint, error) {
 }
 
 // CreateEndpoint registers a URL with a freshly generated signing secret.
-func (s *Store) CreateEndpoint(ctx context.Context, url string, eventTypes []string) (*Endpoint, error) {
-	if url == "" || len(eventTypes) == 0 {
-		return nil, errors.New("store: endpoint needs a URL and at least one event type")
+func (s *Store) CreateEndpoint(ctx context.Context, rawURL string, eventTypes []string) (*Endpoint, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil ||
+		len(eventTypes) == 0 || len(eventTypes) > 50 || slices.Contains(eventTypes, "") {
+		return nil, ErrInvalidEndpoint
 	}
 	secret, err := signing.GenerateSecret()
 	if err != nil {
 		return nil, err
 	}
 	return scanEndpoint(s.pool.QueryRow(ctx, `INSERT INTO relay_endpoints(url, secret, event_types)
- VALUES ($1, $2, $3) RETURNING `+endpointColumns, url, secret, eventTypes))
+ VALUES ($1, $2, $3) RETURNING `+endpointColumns, rawURL, secret, eventTypes))
 }
 
 func (s *Store) Endpoint(ctx context.Context, id int64) (*Endpoint, error) {
@@ -468,9 +473,9 @@ func (s *Store) RecordAttempt(ctx context.Context, a Attempt, next time.Time, b 
 	if err != nil || tag.RowsAffected() == 0 {
 		return false, err
 	}
-	if _, err = tx.Exec(ctx, `INSERT INTO relay_attempts(delivery_id, attempt, started_at, duration_ms, status_code, error, response, outcome, after_resend)
- VALUES ($1, $2, $3, $4, NULLIF($5, 0), NULLIF($6, ''), NULLIF($7, ''), $8, $9)`,
-		a.DeliveryID, a.Attempt, a.StartedAt, a.Duration.Milliseconds(), a.StatusCode, clean(a.Error), clean(a.Response), a.Outcome, a.AfterResend); err != nil {
+	if _, err = tx.Exec(ctx, `INSERT INTO relay_attempts(delivery_id, attempt, started_at, duration_ms, status_code, error, response, outcome, after_resend, probe)
+ VALUES ($1, $2, $3, $4, NULLIF($5, 0), NULLIF($6, ''), NULLIF($7, ''), $8, $9, $10)`,
+		a.DeliveryID, a.Attempt, a.StartedAt, a.Duration.Milliseconds(), a.StatusCode, clean(a.Error), clean(a.Response), a.Outcome, a.AfterResend, a.Probe); err != nil {
 		return false, err
 	}
 	if a.EndpointID != 0 {
@@ -576,7 +581,7 @@ func (s *Store) Resend(ctx context.Context, deliveryID int64, enqueue func(ctx c
 }
 
 func (s *Store) Attempts(ctx context.Context, deliveryID int64) ([]Attempt, error) {
-	rows, err := s.pool.Query(ctx, `SELECT delivery_id, attempt, started_at, duration_ms, coalesce(status_code, 0), coalesce(error, ''), coalesce(response, ''), outcome, after_resend
+	rows, err := s.pool.Query(ctx, `SELECT delivery_id, attempt, started_at, duration_ms, coalesce(status_code, 0), coalesce(error, ''), coalesce(response, ''), outcome, after_resend, probe
  FROM relay_attempts WHERE delivery_id=$1 ORDER BY attempt`, deliveryID)
 	if err != nil {
 		return nil, err
@@ -584,7 +589,7 @@ func (s *Store) Attempts(ctx context.Context, deliveryID int64) ([]Attempt, erro
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Attempt, error) {
 		var a Attempt
 		var ms int64
-		err := row.Scan(&a.DeliveryID, &a.Attempt, &a.StartedAt, &ms, &a.StatusCode, &a.Error, &a.Response, &a.Outcome, &a.AfterResend)
+		err := row.Scan(&a.DeliveryID, &a.Attempt, &a.StartedAt, &ms, &a.StatusCode, &a.Error, &a.Response, &a.Outcome, &a.AfterResend, &a.Probe)
 		a.Duration = time.Duration(ms) * time.Millisecond
 		return a, err
 	})

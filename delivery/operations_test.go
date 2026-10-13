@@ -84,6 +84,9 @@ func TestCircuitOpensAndProbes(t *testing.T) {
 	if len(as) != 4 || rcv.requests() != 4 {
 		t.Fatalf("attempts = %d, requests = %d", len(as), rcv.requests())
 	}
+	if as[0].Probe || as[1].Probe || !as[2].Probe || !as[3].Probe {
+		t.Fatalf("probe flags = %v %v %v %v, want only the last two", as[0].Probe, as[1].Probe, as[2].Probe, as[3].Probe)
+	}
 	const slack = 50 * time.Millisecond
 	if g := gap(as[0], as[1]); g > breaker.Cooldown {
 		t.Fatalf("closed circuit waited %s", g)

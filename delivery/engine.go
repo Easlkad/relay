@@ -140,6 +140,9 @@ func New(pool *pgxpool.Pool, st *store.Store, cfg Config) (*Engine, error) {
 	return e, nil
 }
 
+// Policy is the retry policy in effect.
+func (e *Engine) Policy() Policy { return e.policy }
+
 // Run processes deliveries until ctx is cancelled.
 func (e *Engine) Run(ctx context.Context) error {
 	if e.reconcileAfter > 0 {

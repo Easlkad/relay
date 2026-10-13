@@ -27,7 +27,7 @@
 {{range .Attempts}}{{if .AfterResend}}<li class="marker">manual resend</li>{{end}}
 <li data-outcome="{{.Outcome}}"><span class="mono">#{{.Attempt.Attempt}}</span> {{template "attempt-result" .}}{{if gt .Waited 0}} <span class="muted">after {{dur .Waited}}</span>{{end}}{{if .Probe}} <span class="badge" data-state="probe">probe</span>{{end}}
 {{if .Error}}<span class="err">{{.Error}}</span>{{else if .Response}}<span class="muted">{{short .Response 90}}</span>{{end}}</li>
-{{else}}<li class="muted">queued</li>{{end}}
+{{else}}<li class="muted">first attempt queued or on its way</li>{{end}}
 {{if and (eq .State "pending") .NextAttemptAt}}<li class="next">{{if eq .Endpoint.Circuit "open"}}circuit open, waiting without using a retry · {{end}}next attempt {{until .NextAttemptAt}}</li>{{end}}
 </ol>
 <p class="lane-foot"><span class="muted">{{len .Attempts}} sent · retry budget {{$.MaxAttempts}}</span> <a href="/deliveries/{{.ID}}">full timeline →</a></p>

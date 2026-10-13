@@ -114,7 +114,7 @@ func TestDashboardFlow(t *testing.T) {
 		t.Fatalf("publish: %d %q", code, location)
 	}
 	_, body = fetch(t, srv, "GET", location, nil)
-	mustContain(t, body, "Published evt_", "to 1 endpoint.", `href="/deliveries/1"`, "queued", `hx-trigger="every 1s"`,
+	mustContain(t, body, "Published evt_", "to 1 endpoint.", `href="/deliveries/1"`, "first attempt queued", `hx-trigger="every 1s"`,
 		"Publish again with the same idempotency key", `name="key" value="k"`)
 	code, again := post(t, srv, "/events", url.Values{"type": {"order.paid"}, "data": {`{"order_id":7}`}, "key": {"k"}})
 	if code != 303 || again != strings.Split(location, "?")[0]+"?matched=1" {

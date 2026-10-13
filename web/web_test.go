@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -29,13 +30,26 @@ func setup(t *testing.T) (*httptest.Server, *pgxpool.Pool, *store.Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(New(st, e, quiet))
+	srv := httptest.NewServer(New(st, e, quiet, Options{}))
 	t.Cleanup(srv.Close)
 	return srv, pool, st
 }
 
 // fetch makes a same-origin request and returns the status and body.
 func fetch(t *testing.T, srv *httptest.Server, method, path string, form url.Values) (int, string) {
+	t.Helper()
+	resp, body := do(t, srv, method, path, form, nil)
+	return resp.StatusCode, body
+}
+
+// post makes a same-origin form post and returns the status and Location.
+func post(t *testing.T, srv *httptest.Server, path string, form url.Values) (int, string) {
+	t.Helper()
+	resp, _ := do(t, srv, "POST", path, form, nil)
+	return resp.StatusCode, resp.Header.Get("Location")
+}
+
+func do(t *testing.T, srv *httptest.Server, method, path string, form url.Values, header http.Header) (*http.Response, string) {
 	t.Helper()
 	var body io.Reader
 	if form != nil {
@@ -48,6 +62,9 @@ func fetch(t *testing.T, srv *httptest.Server, method, path string, form url.Val
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
+	for k, v := range header {
+		req.Header[k] = v
+	}
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	client := *srv.Client()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -57,7 +74,7 @@ func fetch(t *testing.T, srv *httptest.Server, method, path string, form url.Val
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
-	return resp.StatusCode, string(b)
+	return resp, string(b)
 }
 
 func mustContain(t *testing.T, body string, parts ...string) {
@@ -92,13 +109,22 @@ func TestDashboardFlow(t *testing.T) {
 	}
 	mustContain(t, body, "Endpoint #1 added", `class="secret">whsec_`, "order.paid, order.refunded")
 
-	code, body = fetch(t, srv, "POST", "/events", url.Values{"type": {"order.paid"}, "data": {`{"order_id": 7}`}, "key": {"k"}})
-	if code != 200 {
-		t.Fatalf("publish: %d", code)
+	code, location := post(t, srv, "/events", url.Values{"type": {"order.paid"}, "data": {`{"order_id": 7}`}, "key": {"k"}})
+	if code != 303 || !strings.HasPrefix(location, "/events/evt_") || !strings.HasSuffix(location, "?published=1") {
+		t.Fatalf("publish: %d %q", code, location)
 	}
-	mustContain(t, body, "Published evt_", "to 1 endpoint.", `href="/deliveries/1"`)
-	_, body = fetch(t, srv, "POST", "/events", url.Values{"type": {"order.paid"}, "data": {`{"order_id":7}`}, "key": {"k"}})
-	mustContain(t, body, "Idempotency key matched")
+	_, body = fetch(t, srv, "GET", location, nil)
+	mustContain(t, body, "Published evt_", "to 1 endpoint.", `href="/deliveries/1"`, "queued", `hx-trigger="every 1s"`,
+		"Publish again with the same idempotency key", `name="key" value="k"`)
+	code, again := post(t, srv, "/events", url.Values{"type": {"order.paid"}, "data": {`{"order_id":7}`}, "key": {"k"}})
+	if code != 303 || again != strings.Split(location, "?")[0]+"?matched=1" {
+		t.Fatalf("idempotent publish: %d %q", code, again)
+	}
+	_, body = fetch(t, srv, "GET", again, nil)
+	mustContain(t, body, "The idempotency key matched")
+	if code, _ = fetch(t, srv, "POST", "/events", url.Values{"type": {"order.paid"}, "data": {`{"order_id":8}`}, "key": {"k"}}); code != 422 {
+		t.Fatalf("key reused for another event: %d", code)
+	}
 	if code, _ = fetch(t, srv, "POST", "/events", url.Values{"type": {"order.paid"}, "data": {`{oops`}}); code != 422 {
 		t.Fatalf("invalid JSON: %d", code)
 	}
@@ -119,6 +145,11 @@ func TestDashboardFlow(t *testing.T) {
 	mustContain(t, body, "Attempt 1", "HTTP 500", "&lt;script&gt;alert(1)&lt;/script&gt;", "Resend")
 	if strings.Contains(body, "hx-trigger") || strings.Contains(body, "<script>") {
 		t.Fatalf("dead delivery still polls or leaks markup:\n%s", body)
+	}
+	_, body = fetch(t, srv, "GET", strings.Split(location, "?")[0]+"/live", nil)
+	mustContain(t, body, "#1</span> HTTP 500", "&lt;script&gt;alert(1)&lt;/script&gt;", `data-state="dead"`)
+	if strings.Contains(body, "hx-trigger") || strings.Contains(body, "<script>") {
+		t.Fatalf("finished event still polls or leaks markup:\n%s", body)
 	}
 
 	code, body = fetch(t, srv, "POST", "/deliveries/1/resend", url.Values{})
@@ -178,5 +209,94 @@ func TestCrossOriginPostRejected(t *testing.T) {
 	}
 	if resp.StatusCode != http.StatusForbidden || n != 0 {
 		t.Fatalf("cross-site post: %d, endpoints=%d", resp.StatusCode, n)
+	}
+}
+
+func TestDemoMode(t *testing.T) {
+	pool := testdb.New(t, delivery.Migrate)
+	st := store.New(pool)
+	e, err := delivery.New(pool, st, delivery.Config{Logger: quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := st.CreateEndpoint(context.Background(), "http://127.0.0.1:9100/flaky", []string{"*"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(New(st, e, quiet, Options{Demo: true, SiteURL: "https://lab.example",
+		Labels:       map[string]Label{ep.URL: {Name: "Flaky", Description: "Fails half the time."}},
+		PublishLimit: Limit{Max: 3, Window: time.Minute}, ClientIPHeader: "X-Real-IP"}))
+	t.Cleanup(srv.Close)
+
+	_, body := fetch(t, srv, "GET", "/", nil)
+	mustContain(t, body, "relay<span>/demo", "Send event", "<option selected>order.paid</option>", "Flaky", "Fails half the time.",
+		`href="https://lab.example/projects/relay"`)
+	key := regexp.MustCompile(`name="key" value="(demo_[a-z0-9]{16})"`).FindStringSubmatch(body)
+	if key == nil {
+		t.Fatalf("no idempotency key in the form:\n%s", body)
+	}
+	for _, hidden := range []string{"Add an endpoint", "whsec_", "Rotate", "Disable"} {
+		if strings.Contains(body, hidden) {
+			t.Fatalf("demo page shows %q", hidden)
+		}
+	}
+	// Endpoints cannot be added, disabled or rotated.
+	for _, path := range []string{"/endpoints", "/endpoints/1/active", "/endpoints/1/rotate"} {
+		if code, _ := fetch(t, srv, "POST", path, url.Values{"url": {"http://192.168.1.1/"}, "types": {"*"}, "active": {"false"}}); code < 400 {
+			t.Fatalf("POST %s: %d", path, code)
+		}
+	}
+	got, err := st.ListEndpoints(context.Background())
+	if err != nil || len(got) != 1 || !got[0].Active || got[0].Secret != ep.Secret {
+		t.Fatalf("endpoints changed: %+v %v", got, err)
+	}
+
+	// Visitors pick a type; the payload is derived from it and the key.
+	for _, form := range []url.Values{{"type": {"admin.delete"}, "key": {key[1]}}, {"type": {"order.paid"}, "key": {"x"}}} {
+		if code, _ := post(t, srv, "/events", form); code != 422 {
+			t.Fatalf("invalid demo event %v: %d", form, code)
+		}
+	}
+	form := url.Values{"type": {"order.paid"}, "key": {key[1]}, "data": {`{"injected": true}`}}
+	code, location := post(t, srv, "/events", form)
+	if code != 303 {
+		t.Fatalf("publish: %d", code)
+	}
+	resp, body := do(t, srv, "GET", location, nil, http.Header{"Hx-Request": {"true"}})
+	mustContain(t, body, "to 1 endpoint", "Flaky", "&#34;order_id&#34;: &#34;ord_", "&#34;currency&#34;: &#34;EUR&#34;")
+	if strings.Contains(body, "injected") || resp.Header.Get("HX-Push-Url") != strings.Split(location, "?")[0] {
+		t.Fatalf("payload or history: push %q\n%s", resp.Header.Get("HX-Push-Url"), body)
+	}
+	// The same form again is the same request: the original event comes back.
+	if code, again := post(t, srv, "/events", form); code != 303 || !strings.HasSuffix(again, "?matched=1") {
+		t.Fatalf("repeat: %d %q", code, again)
+	}
+	// Two posts used up a limit of three for this client; others are unaffected.
+	other := url.Values{"type": {"invoice.created"}, "key": {"demo_otherclient01"}}
+	if code, _ := post(t, srv, "/events", other); code != 303 {
+		t.Fatalf("third post: %d", code)
+	}
+	if code, _ := post(t, srv, "/events", other); code != 429 {
+		t.Fatalf("over the limit: %d", code)
+	}
+	resp, _ = do(t, srv, "POST", "/events", other, http.Header{"X-Real-Ip": {"203.0.113.9"}})
+	if resp.StatusCode != 303 {
+		t.Fatalf("another client: %d", resp.StatusCode)
+	}
+	var events int
+	if err = pool.QueryRow(context.Background(), `SELECT count(*) FROM relay_events`).Scan(&events); err != nil || events != 2 {
+		t.Fatalf("events=%d err=%v", events, err)
+	}
+	if code, body := fetch(t, srv, "GET", "/healthz", nil); code != 200 || body != "ok\n" {
+		t.Fatalf("healthz: %d %q", code, body)
+	}
+}
+
+func TestDemoDataIsStable(t *testing.T) {
+	for _, typ := range DemoEventTypes {
+		a, b := demoData(typ, "demo_abc12345"), demoData(typ, "demo_abc12345")
+		if a != b || a == demoData(typ, "demo_abc12346") || !json.Valid([]byte(a)) {
+			t.Fatalf("%s: %s / %s", typ, a, b)
+		}
 	}
 }

@@ -1,8 +1,16 @@
 {{define "page"}}{{template "top" "Deliveries"}}
-<section class="intro"><h1>Webhook deliveries</h1>
-<p>Every event fans out to its subscribed endpoints. Failed attempts retry with backoff, then dead-letter. This page refreshes every two seconds.</p></section>
+{{if demo}}<section class="intro"><h1>Webhook delivery you can watch fail</h1>
+<p>Send an event and relay fans it out to five receivers running next to it. Each request is signed, and failed attempts are retried with backoff and jitter until they succeed or are dead-lettered. Every receiver fails in its own way. Open the event to watch all five timelines live.</p></section>
+{{else}}<section class="intro"><h1>Webhook deliveries</h1>
+<p>Every event fans out to its subscribed endpoints. Failed attempts retry with backoff, then dead-letter. This page refreshes every two seconds.</p></section>{{end}}
 {{template "flash" .Flash}}
-<div class="forms">
+{{if demo}}<form class="card send" method="post" action="/events">
+<label>Event type <select name="type">{{range .Types}}<option{{if eq . $.Event.Type}} selected{{end}}>{{.}}</option>{{end}}</select></label>
+<input type="hidden" name="key" value="{{.Event.Key}}">
+<button class="button" type="submit">Send event</button>
+<p class="muted">The payload is generated for you. The form carries an idempotency key, so a double click publishes once.</p>
+</form>
+{{else}}<div class="forms">
 <form class="card" method="post" action="/events">
 <h2>Send an event</h2>
 <label>Type <input name="type" value="{{.Event.Type}}" required maxlength="200"></label>
@@ -17,26 +25,26 @@
 <button class="button" type="submit">Add endpoint</button>
 <p class="muted">The secret is shown once after adding or rotating.</p>
 </form>
-</div>
+</div>{{end}}
 {{template "live" .Live}}
 {{template "bottom"}}{{end}}
 
 {{define "live"}}<section id="live" hx-get="/live{{if .State}}?state={{.State}}{{end}}" hx-trigger="every 2s" hx-swap="outerHTML">
-<h2 class="section">Endpoints</h2>
+<h2 class="section">{{if demo}}Receivers{{else}}Endpoints{{end}}</h2>
 <div class="scroll"><table class="list">
-<thead><tr><th>Endpoint</th><th>Types</th><th>Health</th><th>Secret</th><th></th></tr></thead>
+<thead><tr><th>{{if demo}}Receiver{{else}}Endpoint{{end}}</th>{{if demo}}<th>Behavior</th>{{else}}<th>Types</th>{{end}}<th>Health</th>{{if not demo}}<th>Secret</th><th></th>{{end}}</tr></thead>
 <tbody>{{range .Endpoints}}<tr>
-<td><span class="muted">#{{.ID}}</span> <span class="mono">{{.URL}}</span></td>
-<td class="mono">{{join .EventTypes ", "}}</td>
+<td>{{template "endpoint" .}}</td>
+{{if demo}}<td class="muted">{{with .Label}}{{.Description}}{{end}}</td>{{else}}<td class="mono">{{join .EventTypes ", "}}</td>{{end}}
 <td>{{if .Active}}<span class="badge" data-state="circuit-{{.Circuit}}">circuit {{.Circuit}}</span>{{else}}<span class="badge" data-state="disabled">disabled</span>{{end}}
 {{if .ConsecutiveFailures}}<span class="muted">{{.ConsecutiveFailures}} failed in a row</span>{{end}}
 {{if eq .Circuit "open"}}<span class="muted">· probe {{until .CircuitOpenUntil}}</span>{{end}}</td>
-<td><span class="mono">{{mask .Secret}}</span>{{if .Rotating}} <span class="muted">· old secret signs {{until .PreviousExpiresAt}}</span>{{end}}</td>
+{{if not demo}}<td><span class="mono">{{mask .Secret}}</span>{{if .Rotating}} <span class="muted">· old secret signs {{until .PreviousExpiresAt}}</span>{{end}}</td>
 <td class="actions">
 <form method="post" action="/endpoints/{{.ID}}/active"><input type="hidden" name="active" value="{{not .Active}}"><button class="link" type="submit">{{if .Active}}Disable{{else}}Enable{{end}}</button></form>
 <form method="post" action="/endpoints/{{.ID}}/rotate"><input type="hidden" name="grace" value="86400"><button class="link" type="submit" title="Both secrets sign for 24 hours">Rotate</button></form>
 <form method="post" action="/endpoints/{{.ID}}/rotate"><input type="hidden" name="grace" value="0"><button class="link" type="submit" title="The old secret stops signing at once">Rotate now</button></form>
-</td></tr>{{else}}<tr><td colspan="5" class="muted">No endpoints yet. Add one above.</td></tr>{{end}}</tbody>
+</td>{{end}}</tr>{{else}}<tr><td colspan="5" class="muted">No endpoints yet. Add one above.</td></tr>{{end}}</tbody>
 </table></div>
 
 <h2 class="section">Deliveries <span class="muted">latest 25</span></h2>
@@ -45,11 +53,11 @@
 {{range $s := states}}<a href="/?state={{$s}}" {{if eq $.State $s}}aria-current="page"{{end}}>{{$s}} <span class="count">{{index $.Counts $s}}</span></a>{{end}}
 </nav>
 <div class="scroll"><table class="list">
-<thead><tr><th>Delivery</th><th>Event</th><th>Endpoint</th><th>State</th><th>Attempts</th><th>Next / last error</th></tr></thead>
+<thead><tr><th>Delivery</th><th>Event</th><th>{{if demo}}Receiver{{else}}Endpoint{{end}}</th><th>State</th><th>Attempts</th><th>Next / last error</th></tr></thead>
 <tbody>{{range .Deliveries}}<tr>
 <td><a class="mono" href="/deliveries/{{.ID}}">#{{.ID}}</a></td>
-<td><span class="mono">{{.EventType}}</span></td>
-<td class="mono">#{{.EndpointID}}</td>
+<td><a class="mono" href="/events/{{.EventPublicID}}">{{.EventType}}</a></td>
+<td>{{with .Label}}{{.Name}}{{else}}<span class="mono">#{{.EndpointID}}</span>{{end}}</td>
 <td><span class="badge" data-state="{{.State}}">{{.State}}</span></td>
 <td>{{.Attempts}}</td>
 <td>{{if and (eq .State "pending") .NextAttemptAt}}next {{until .NextAttemptAt}}{{if .LastError}} · {{end}}{{end}}{{with .LastError}}<span class="err">{{.}}</span>{{end}}</td>

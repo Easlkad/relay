@@ -1,0 +1,36 @@
+{{define "page"}}{{template "top" "Event"}}
+<p class="back"><a href="/">← all deliveries</a></p>
+{{template "flash" .Flash}}
+{{template "live" .Live}}
+<section><h2 class="section">Payload</h2>
+<p class="muted">The signed body, the same bytes in every attempt to every endpoint. Each request carries a fresh timestamp and signature in its <span class="mono">webhook-*</span> headers.</p>
+<pre class="payload">{{.Body}}</pre>
+{{with .Live.Event.IdempotencyKey}}<form class="again" method="post" action="/events">
+<input type="hidden" name="type" value="{{$.Live.Event.Type}}"><input type="hidden" name="data" value="{{$.Data}}"><input type="hidden" name="key" value="{{.}}">
+<button class="button" type="submit">Publish again with the same idempotency key</button>
+<span class="muted">Shows what a client retrying its request gets: the original event, not a new one.</span>
+</form>{{end}}</section>
+{{template "bottom"}}{{end}}
+
+{{define "live"}}<section id="live" {{if .Pending}}hx-get="/events/{{.Event.PublicID}}/live" hx-trigger="every 1s" hx-swap="outerHTML"{{end}}>
+<header class="delivery-head"><h1 class="mono">{{.Event.PublicID}}</h1></header>
+<dl class="facts">
+<dt>Type</dt><dd class="mono">{{.Event.Type}}</dd>
+<dt>Created</dt><dd><time datetime="{{stamp .Event.CreatedAt}}">{{clock .Event.CreatedAt}}</time></dd>
+<dt>Deliveries</dt><dd>{{len .Deliveries}}, one per subscribed endpoint, each with its own retries. {{if .Pending}}Updating live.{{end}}</dd>
+</dl>
+<div class="lanes">
+{{range .Deliveries}}<article class="card lane">
+<header><h2>{{template "endpoint" .Endpoint}}</h2><span class="badge" data-state="{{.State}}">{{.State}}</span></header>
+{{with .Endpoint.Label}}<p class="muted">{{.Description}}</p>{{end}}
+<ol class="steps">
+{{range .Attempts}}{{if .AfterResend}}<li class="marker">manual resend</li>{{end}}
+<li data-outcome="{{.Outcome}}"><span class="mono">#{{.Attempt.Attempt}}</span> {{template "attempt-result" .}}{{if gt .Waited 0}} <span class="muted">after {{dur .Waited}}</span>{{end}}{{if .Probe}} <span class="badge" data-state="probe">probe</span>{{end}}
+{{if .Error}}<span class="err">{{.Error}}</span>{{else if .Response}}<span class="muted">{{short .Response 90}}</span>{{end}}</li>
+{{else}}<li class="muted">queued</li>{{end}}
+{{if and (eq .State "pending") .NextAttemptAt}}<li class="next">{{if eq .Endpoint.Circuit "open"}}circuit open, waiting without using a retry · {{end}}next attempt {{until .NextAttemptAt}}</li>{{end}}
+</ol>
+<p class="lane-foot"><span class="muted">{{len .Attempts}} sent · retry budget {{$.MaxAttempts}}</span> <a href="/deliveries/{{.ID}}">full timeline →</a></p>
+</article>{{else}}<p class="muted">No endpoint was subscribed to this event type, so nothing was delivered.</p>{{end}}
+</div>
+</section>{{end}}

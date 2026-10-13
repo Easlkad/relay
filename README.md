@@ -32,6 +32,47 @@ go test -count=1 ./...
 wsl -d Ubuntu -- bash /mnt/d/Personal/relay/scripts/verify.sh   # gofmt + vet + race, Docker'da
 ```
 
+## Canlı demo (`relay demo`)
+
+`relay demo` herkese açık demo modudur: worker, demo modunda dashboard ve aynı
+süreçte loopback adresinde (`127.0.0.1:9100`) çalışan beş demo alıcısı. Her
+olay beşine birden gider; olay sayfası beş zaman çizelgesini canlı gösterir.
+
+| Alıcı | Davranış | Gösterdiği |
+|---|---|---|
+| Healthy | İmzayı doğrular, hemen 200 | Normal yol |
+| Flaky | İsteklerin yarısına rastgele 500 | Jitter'lı backoff ile retry |
+| Slow | Yeni mesaj 5 sn sürer (relay 3 sn bekler) ama işlenir | Zaman aşımı, at-least-once, alıcıda `webhook-id` ile tekilleştirme |
+| Outage | Mesajı ilk gördükten sonra 10 sn boyunca 503 | Kesinti boyunca backoff, sonra başarı |
+| Wrong secret | Başka bir secret ile doğrular, 401 | 4xx'in kalıcı sayılması, dead-letter, elle yeniden gönderme |
+
+Alıcıların durumu mesaj başınadır, bu yüzden ziyaretçiler birbirini etkilemez.
+Paylaşılan tek şey endpoint'lerin circuit breaker'ıdır, gerçekte de böyledir.
+
+Demo modunda neler değişir:
+- Endpoint'ler sabittir. Ekleme, devre dışı bırakma ve rotasyon rotaları
+  kayıtlı değildir; secret hiç gösterilmez. Başlangıçta demo dışındaki
+  endpoint'ler devre dışı bırakılır. JSON API yoktur.
+- Ziyaretçi yalnızca olay tipini seçer. Payload, tip ve formun idempotency
+  anahtarından üretilir. Bu yüzden aynı form iki kez gönderilirse olay bir kez
+  yayınlanır. Ziyaretçi metni sayfada hiçbir zaman gösterilmez.
+- IP başına 10 dakikada 12 olay ve 12 yeniden gönderme sınırı vardır. IP'nin
+  yalnızca hash'i bellekte tutulur, loglanmaz. İstemci IP'si `CLIENT_IP_HEADER`
+  ile alınır. 300 teslimat beklemedeyken yeni olay kabul edilmez.
+- Kısa takvim kullanılır: retry aralıkları 2, 4, 8 ve 16 sn, zaman aşımı 3 sn,
+  breaker 15 sn ile en çok 2 dk arasında. Son 100 olay ve en çok 1 saatlik veri
+  tutulur, bitmiş conveyor işleri de silinir (`-keep`, `-max-age`). Bayrakların
+  hepsi `worker` ile aynıdır.
+
+```powershell
+$env:DATABASE_URL = 'postgres://relay:relay@127.0.0.1:55433/relay?sslmode=disable&search_path=relay_demo'
+go run ./cmd/relay demo -addr 127.0.0.1:8094
+```
+
+Vitrinde (`relay.easlkad.live`), showcase'in Postgres'inde ayrı bir şema ve
+yalnız o şemaya yetkili bir rol ile, internal ağda çalışır. Ayrıntılar
+showcase reposunda.
+
 ## HTTP API
 
 Tüm istekler `Authorization: Bearer $RELAY_API_KEY` ister. Anahtar
@@ -133,8 +174,9 @@ Gövde Standard Webhooks zarfıdır: `{"type":…,"timestamp":…,"data":…}`.
 | `signing` | Secret üretme, imzalama, imza eşleştirme |
 | `verify` | Alıcı tarafı doğrulama + replay penceresi |
 | `store` | Şema, endpoint/olay/teslimat/deneme sorguları |
-| `delivery` | HTTP gönderici, retry politikası, circuit breaker, conveyor işleri, `Publish`, `Resend`, reconciler |
+| `delivery` | HTTP gönderici, retry politikası, circuit breaker, conveyor işleri, `Publish`, `Resend`, reconciler, saklama temizliği |
 | `api` | JSON API (Bearer anahtar) |
-| `web` | htmx dashboard (html/template, gömülü statik dosyalar) |
+| `web` | htmx dashboard (html/template, gömülü statik dosyalar), olay sayfası, demo modu, IP başına rate limit |
+| `demo` | Beş demo alıcısı ve demo endpoint'lerinin kurulumu |
 | `internal/testdb` | Testler için geçici Postgres şeması |
-| `cmd/relay` | CLI: serve, worker, migrate, endpoint, send, deliveries, attempts, resend, receiver |
+| `cmd/relay` | CLI: serve, demo, worker, migrate, endpoint, send, deliveries, attempts, resend, receiver |

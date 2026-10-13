@@ -10,8 +10,8 @@
 {{define "live"}}<section id="live" {{if .Pending}}hx-get="/deliveries/{{.Target.Delivery.ID}}/live" hx-trigger="every 1s" hx-swap="outerHTML"{{end}}>
 {{with .Target}}<header class="delivery-head"><h1>Delivery #{{.Delivery.ID}}</h1><span class="badge" data-state="{{.Delivery.State}}">{{.Delivery.State}}</span></header>
 <dl class="facts">
-<dt>Event</dt><dd><span class="mono">{{.Event.PublicID}}</span> · <span class="mono">{{.Event.Type}}</span></dd>
-<dt>Endpoint</dt><dd><span class="muted">#{{.Endpoint.ID}}</span> <span class="mono">{{.Endpoint.URL}}</span>{{if not .Endpoint.Active}} <span class="badge" data-state="disabled">disabled</span>{{end}}</dd>
+<dt>Event</dt><dd><a class="mono" href="/events/{{.Event.PublicID}}">{{.Event.PublicID}}</a> · <span class="mono">{{.Event.Type}}</span></dd>
+<dt>Endpoint</dt><dd>{{with $.Label}}<strong>{{.Name}}</strong> {{end}}<span class="muted">#{{.Endpoint.ID}}</span> <span class="mono">{{.Endpoint.URL}}</span>{{if not .Endpoint.Active}} <span class="badge" data-state="disabled">disabled</span>{{end}}</dd>
 <dt>Created</dt><dd><time datetime="{{stamp .Delivery.CreatedAt}}">{{clock .Delivery.CreatedAt}}</time></dd>
 </dl>{{end}}
 

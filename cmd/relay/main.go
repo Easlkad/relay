@@ -11,17 +11,21 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
+	"conveyor"
 	"github.com/Easlkad/relay/api"
 	"github.com/Easlkad/relay/delivery"
+	"github.com/Easlkad/relay/demo"
 	"github.com/Easlkad/relay/store"
 	"github.com/Easlkad/relay/verify"
 	"github.com/Easlkad/relay/web"
@@ -40,8 +44,12 @@ const usage = `usage: relay <command> [flags]
   attempts DELIVERY_ID                      show a delivery's attempts
   resend DELIVERY_ID                        queue a dead delivery again with a fresh retry budget
   worker [-schedule 5s,30s,...] [-timeout 10s] [-concurrency 8] [-breaker 5] [-cooldown 30s]
+         [-max-cooldown 10m] [-rescue 1s] [-keep N] [-max-age D]
   serve [-addr 127.0.0.1:8084] [worker flags]
                                             worker + JSON API (/api/, needs RELAY_API_KEY) + dashboard
+  demo [-addr :8080] [-receiver 127.0.0.1:9100] [worker flags]
+                                            public demo: worker + read-only dashboard + five
+                                            in-process receivers (CLIENT_IP_HEADER, SITE_URL)
   receiver -secret whsec_... [-addr :9000] [-fail 0.3] [-slow 0s]
                                             local test receiver that verifies signatures
 
@@ -53,7 +61,7 @@ func main() {
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1], os.Args[2:]); err != nil {
 		fmt.Fprintln(os.Stderr, "relay:", err)
@@ -92,6 +100,8 @@ func run(ctx context.Context, cmd string, args []string) error {
 		return serve(ctx, pool, st, args)
 	case "worker":
 		return worker(ctx, pool, st, args)
+	case "demo":
+		return demoCmd(ctx, pool, st, args)
 	}
 	return fmt.Errorf("unknown command %q\n%s", cmd, usage)
 }
@@ -231,13 +241,33 @@ func attempts(ctx context.Context, st *store.Store, args []string) error {
 	return w.Flush()
 }
 
-// engineFlags registers the delivery tuning flags shared by worker and serve.
-func engineFlags(fs *flag.FlagSet) func(context.Context, *pgxpool.Pool, *store.Store) (*delivery.Engine, error) {
-	schedule := fs.String("schedule", "", "retry delays, e.g. 1s,2s,4s (default: production schedule)")
-	timeout := fs.Duration("timeout", delivery.DefaultPolicy.Timeout, "HTTP timeout per attempt")
+// engineSettings are the defaults of the delivery tuning flags.
+type engineSettings struct {
+	schedule            string
+	timeout, cooldown   time.Duration
+	maxCooldown, rescue time.Duration
+	keep                int
+	maxAge              time.Duration
+}
+
+var production = engineSettings{timeout: delivery.DefaultPolicy.Timeout, cooldown: delivery.DefaultBreaker.Cooldown,
+	maxCooldown: delivery.DefaultBreaker.MaxCooldown, rescue: time.Second}
+
+// The demo retries within half a minute and keeps an hour of history.
+var demoSettings = engineSettings{schedule: "2s,4s,8s,16s", timeout: 3 * time.Second, cooldown: 15 * time.Second,
+	maxCooldown: 2 * time.Minute, rescue: 200 * time.Millisecond, keep: 100, maxAge: time.Hour}
+
+// engineFlags registers the delivery tuning flags shared by worker, serve and demo.
+func engineFlags(fs *flag.FlagSet, def engineSettings) func(context.Context, *pgxpool.Pool, *store.Store) (*delivery.Engine, error) {
+	schedule := fs.String("schedule", def.schedule, "retry delays, e.g. 1s,2s,4s (empty: production schedule)")
+	timeout := fs.Duration("timeout", def.timeout, "HTTP timeout per attempt")
 	concurrency := fs.Int("concurrency", 8, "parallel deliveries")
 	threshold := fs.Int("breaker", delivery.DefaultBreaker.Threshold, "consecutive failures that open an endpoint's circuit, 0 to disable")
-	cooldown := fs.Duration("cooldown", delivery.DefaultBreaker.Cooldown, "first circuit cooldown, doubled per failed probe")
+	cooldown := fs.Duration("cooldown", def.cooldown, "first circuit cooldown, doubled per failed probe")
+	maxCooldown := fs.Duration("max-cooldown", def.maxCooldown, "longest circuit cooldown")
+	rescue := fs.Duration("rescue", def.rescue, "how often scheduled attempts are made due; their times round up to it")
+	keep := fs.Int("keep", def.keep, "newest events kept, older ones deleted every minute (0: keep all)")
+	maxAge := fs.Duration("max-age", def.maxAge, "events older than this are deleted every minute (0: keep all)")
 	return func(ctx context.Context, pool *pgxpool.Pool, st *store.Store) (*delivery.Engine, error) {
 		policy := delivery.Policy{Timeout: *timeout, Jitter: delivery.DefaultPolicy.Jitter}
 		if *schedule != "" {
@@ -249,21 +279,23 @@ func engineFlags(fs *flag.FlagSet) func(context.Context, *pgxpool.Pool, *store.S
 				policy.Schedule = append(policy.Schedule, d)
 			}
 		}
-		breaker := store.Breaker{Threshold: *threshold, Cooldown: *cooldown, MaxCooldown: max(*cooldown, delivery.DefaultBreaker.MaxCooldown)}
+		breaker := store.Breaker{Threshold: *threshold, Cooldown: *cooldown, MaxCooldown: max(*cooldown, *maxCooldown)}
 		if *threshold <= 0 {
 			breaker = store.Breaker{Threshold: -1}
 		}
 		if err := delivery.Migrate(ctx, pool); err != nil {
 			return nil, err
 		}
-		slog.Info("delivery engine", "schedule", cmp.Or(*schedule, "default"), "breaker", *threshold)
-		return delivery.New(pool, st, delivery.Config{Policy: policy, Breaker: breaker, Concurrency: *concurrency})
+		slog.Info("delivery engine", "schedule", cmp.Or(*schedule, "default"), "timeout", *timeout, "breaker", *threshold,
+			"keep", *keep, "max_age", *maxAge)
+		return delivery.New(pool, st, delivery.Config{Policy: policy, Breaker: breaker, Concurrency: *concurrency,
+			Retention: delivery.Retention{Events: *keep, MaxAge: *maxAge}, Conveyor: conveyor.Config{RescueInterval: *rescue}})
 	}
 }
 
 func worker(ctx context.Context, pool *pgxpool.Pool, st *store.Store, args []string) error {
 	fs := flag.NewFlagSet("worker", flag.ContinueOnError)
-	start := engineFlags(fs)
+	start := engineFlags(fs, production)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -281,7 +313,7 @@ func worker(ctx context.Context, pool *pgxpool.Pool, st *store.Store, args []str
 func serve(ctx context.Context, pool *pgxpool.Pool, st *store.Store, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	addr := fs.String("addr", "127.0.0.1:8084", "listen address")
-	start := engineFlags(fs)
+	start := engineFlags(fs, production)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -295,10 +327,63 @@ func serve(ctx context.Context, pool *pgxpool.Pool, st *store.Store, args []stri
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/api/", api.New(st, e, key, slog.Default()))
-	mux.Handle("/", web.New(st, e, slog.Default()))
-	srv := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second,
-		WriteTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
+	mux.Handle("/", web.New(st, e, slog.Default(), web.Options{}))
+	return runServer(ctx, e, newServer(*addr, mux))
+}
 
+// demoCmd runs the public demo: the worker, the dashboard in demo mode and
+// the demo receivers on a loopback address. There is no JSON API.
+func demoCmd(ctx context.Context, pool *pgxpool.Pool, st *store.Store, args []string) error {
+	fs := flag.NewFlagSet("demo", flag.ContinueOnError)
+	addr := fs.String("addr", ":8080", "dashboard listen address")
+	receiverAddr := fs.String("receiver", "127.0.0.1:9100", "demo receivers' listen address, loopback only")
+	publish := fs.Int("publish-limit", 12, "events one client may send per 10 minutes")
+	resends := fs.Int("resend-limit", 12, "resends one client may make per 10 minutes")
+	maxPending := fs.Int("max-pending", 300, "refuse new events while this many deliveries are pending")
+	start := engineFlags(fs, demoSettings)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	// The receivers must not be reachable from outside the container.
+	if host, _, err := net.SplitHostPort(*receiverAddr); err != nil || !net.ParseIP(host).IsLoopback() {
+		return fmt.Errorf("demo: -receiver must be a loopback address, got %q", *receiverAddr)
+	}
+	ln, err := net.Listen("tcp", *receiverAddr)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+	e, err := start(ctx, pool, st)
+	if err != nil {
+		return err
+	}
+	receiver, labels, err := demo.Setup(ctx, st, "http://"+*receiverAddr)
+	if err != nil {
+		return err
+	}
+	receivers := newServer(*receiverAddr, receiver)
+	go func() {
+		if err := receivers.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("demo receivers stopped", "err", err)
+		}
+	}()
+	defer receivers.Close()
+	window := 10 * time.Minute
+	dashboard := web.New(st, e, slog.Default(), web.Options{Demo: true, Labels: labels,
+		ClientIPHeader: os.Getenv("CLIENT_IP_HEADER"), SiteURL: strings.TrimSuffix(os.Getenv("SITE_URL"), "/"),
+		PublishLimit: web.Limit{Max: *publish, Window: window}, ResendLimit: web.Limit{Max: *resends, Window: window},
+		MaxPending: *maxPending})
+	slog.Info("demo receivers listening", "addr", *receiverAddr)
+	return runServer(ctx, e, newServer(*addr, dashboard))
+}
+
+func newServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second,
+		WriteTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 16 << 10}
+}
+
+// runServer serves srv while the engine works; either one stopping stops both.
+func runServer(ctx context.Context, e *delivery.Engine, srv *http.Server) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	engineDone := make(chan error, 1)
@@ -313,8 +398,8 @@ func serve(ctx context.Context, pool *pgxpool.Pool, st *store.Store, args []stri
 		defer done()
 		_ = srv.Shutdown(shutdown)
 	}()
-	slog.Info("relay listening", "addr", *addr)
-	err = srv.ListenAndServe()
+	slog.Info("relay listening", "addr", srv.Addr)
+	err := srv.ListenAndServe()
 	cancel()
 	if errors.Is(err, http.ErrServerClosed) {
 		err = nil

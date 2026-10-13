@@ -5,10 +5,12 @@
 package delivery
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"time"
 
@@ -46,6 +48,18 @@ type reconcileArgs struct{}
 
 func (reconcileArgs) Kind() string { return "relay.reconcile" }
 
+type cleanupArgs struct{}
+
+func (cleanupArgs) Kind() string { return "relay.cleanup" }
+
+// Retention bounds the history kept. The zero value keeps everything.
+type Retention struct {
+	Events int           // newest events kept, 0 for no limit
+	MaxAge time.Duration // events older than this are deleted, 0 for no limit
+}
+
+func (r Retention) enabled() bool { return r.Events > 0 || r.MaxAge > 0 }
+
 type Config struct {
 	Policy Policy // zero value uses DefaultPolicy
 	// Breaker zero value uses DefaultBreaker; a negative Threshold disables it.
@@ -53,10 +67,13 @@ type Config struct {
 	// ReconcileAfter zero uses DefaultReconcileAfter; negative disables the
 	// periodic reconciliation.
 	ReconcileAfter time.Duration
-	Queue          string
-	Concurrency    int
-	Sender         *Sender
-	Logger         *slog.Logger
+	// Retention, when set, deletes old events and finished delivery jobs
+	// every minute.
+	Retention   Retention
+	Queue       string
+	Concurrency int
+	Sender      *Sender
+	Logger      *slog.Logger
 	// Conveyor tunes the job client; its Queues and Logger are set by relay.
 	Conveyor conveyor.Config
 }
@@ -69,6 +86,7 @@ type Engine struct {
 	policy         Policy
 	breaker        store.Breaker
 	reconcileAfter time.Duration
+	retention      Retention
 	queue          string
 	logger         *slog.Logger
 }
@@ -84,7 +102,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 
 func New(pool *pgxpool.Pool, st *store.Store, cfg Config) (*Engine, error) {
 	e := &Engine{pool: pool, store: st, sender: cfg.Sender, policy: cfg.Policy, breaker: cfg.Breaker,
-		reconcileAfter: cfg.ReconcileAfter, queue: cfg.Queue, logger: cfg.Logger}
+		reconcileAfter: cfg.ReconcileAfter, retention: cfg.Retention, queue: cfg.Queue, logger: cfg.Logger}
 	// A nil schedule means the default; an empty one means a single attempt.
 	if e.policy.Schedule == nil {
 		e.policy.Schedule, e.policy.Jitter = DefaultPolicy.Schedule, DefaultPolicy.Jitter
@@ -120,6 +138,9 @@ func New(pool *pgxpool.Pool, st *store.Store, cfg Config) (*Engine, error) {
 	if err := conveyor.Register(&workers, e.reconcileJob); err != nil {
 		return nil, err
 	}
+	if err := conveyor.Register(&workers, e.cleanupJob); err != nil {
+		return nil, err
+	}
 	cc := cfg.Conveyor
 	cc.Queues = map[string]int{e.queue: cfg.Concurrency}
 	cc.Logger = e.logger
@@ -148,6 +169,13 @@ func (e *Engine) Run(ctx context.Context) error {
 	if e.reconcileAfter > 0 {
 		if err := e.client.UpsertPeriodic(ctx, conveyor.PeriodicJob{Name: "relay.reconcile", Spec: "@every 1m",
 			Args: reconcileArgs{}, Options: conveyor.EnqueueOptions{Queue: e.queue, MaxAttempts: 3}}); err != nil {
+			return err
+		}
+	}
+	// A cleanup job left from an earlier run with retention does nothing.
+	if e.retention.enabled() {
+		if err := e.client.UpsertPeriodic(ctx, conveyor.PeriodicJob{Name: "relay.cleanup", Spec: "@every 1m",
+			Args: cleanupArgs{}, Options: conveyor.EnqueueOptions{Queue: e.queue, MaxAttempts: 3}}); err != nil {
 			return err
 		}
 	}
@@ -293,4 +321,34 @@ func (e *Engine) Reconcile(ctx context.Context, olderThan time.Duration, token i
 		}
 	}
 	return n, nil
+}
+
+func (e *Engine) cleanupJob(ctx context.Context, _ *conveyor.TypedJob[cleanupArgs]) error {
+	if !e.retention.enabled() {
+		return nil
+	}
+	events, jobs, err := e.Cleanup(ctx, e.retention)
+	if events > 0 || jobs > 0 {
+		e.logger.Info("retention cleanup", "events", events, "jobs", jobs)
+	}
+	return err
+}
+
+// Cleanup deletes the events outside r and relay's finished jobs older than
+// r.MaxAge (an hour when unset). Like Reconcile, it works on conveyor's table directly.
+func (e *Engine) Cleanup(ctx context.Context, r Retention) (events, jobs int64, err error) {
+	keep, age := r.Events, r.MaxAge
+	if keep <= 0 {
+		keep = math.MaxInt32
+	}
+	if age <= 0 {
+		age = 100 * 365 * 24 * time.Hour
+	}
+	if events, err = e.store.Cleanup(ctx, keep, age); err != nil {
+		return events, 0, err
+	}
+	tag, err := e.pool.Exec(ctx, `DELETE FROM conveyor_jobs WHERE kind = ANY($1)
+ AND state IN ('completed', 'cancelled', 'discarded') AND finished_at < now() - make_interval(secs => $2::float8)`,
+		[]string{deliverArgs{}.Kind(), reconcileArgs{}.Kind(), cleanupArgs{}.Kind()}, cmp.Or(r.MaxAge, time.Hour).Seconds())
+	return events, tag.RowsAffected(), err
 }

@@ -283,3 +283,62 @@ func TestReconcileRequeuesLostDelivery(t *testing.T) {
 		t.Fatalf("receiver got %d requests", n)
 	}
 }
+
+func TestCleanupKeepsNewestEvents(t *testing.T) {
+	pool := testPool(t)
+	st := store.New(pool)
+	ctx := context.Background()
+	e := testEngine(t, pool, fastPolicy(0))
+	rcv := newReceiver(t, 200)
+	rcv.register(t, st, "*")
+	var ids []int64
+	for range 4 {
+		ev, _ := publish(t, e, "order.paid")
+		ids = append(ids, ev.ID)
+	}
+	run(t, e)
+	for _, id := range ids {
+		var state string
+		for deadline := time.Now().Add(10 * time.Second); state != store.StateSucceeded; {
+			if time.Now().After(deadline) {
+				t.Fatalf("event %d not delivered", id)
+			}
+			if err := pool.QueryRow(ctx, `SELECT state FROM relay_deliveries WHERE event_id=$1`, id).Scan(&state); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	// The oldest event is also past the age limit; the second falls outside the newest two.
+	if _, err := pool.Exec(ctx, `UPDATE relay_events SET created_at = now() - interval '2 hours' WHERE id=$1`, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE conveyor_jobs SET finished_at = now() - interval '2 hours' WHERE kind='relay.deliver'`); err != nil {
+		t.Fatal(err)
+	}
+	events, jobs, err := e.Cleanup(ctx, Retention{Events: 2, MaxAge: time.Hour})
+	if err != nil || events != 2 || jobs != 4 {
+		t.Fatalf("cleanup: events=%d jobs=%d err=%v", events, jobs, err)
+	}
+	var left []int64
+	rows, _ := pool.Query(ctx, `SELECT id FROM relay_events ORDER BY id`)
+	for rows.Next() {
+		var id int64
+		_ = rows.Scan(&id)
+		left = append(left, id)
+	}
+	var orphans int
+	if err = pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM relay_deliveries) + (SELECT count(*) FROM relay_attempts) - 4`).Scan(&orphans); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(left, ids[2:]) || orphans != 0 {
+		t.Fatalf("left %v (want %v), %d extra rows", left, ids[2:], orphans)
+	}
+	// Nothing to do the second time; a zero retention deletes nothing.
+	if events, jobs, err = e.Cleanup(ctx, Retention{Events: 2, MaxAge: time.Hour}); events != 0 || jobs != 0 || err != nil {
+		t.Fatalf("second cleanup: %d %d %v", events, jobs, err)
+	}
+	if events, _, err = e.Cleanup(ctx, Retention{}); events != 0 || err != nil {
+		t.Fatalf("zero retention: %d %v", events, err)
+	}
+}

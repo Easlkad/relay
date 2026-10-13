@@ -586,13 +586,15 @@ func (s *Store) Attempts(ctx context.Context, deliveryID int64) ([]Attempt, erro
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Attempt, error) {
-		var a Attempt
-		var ms int64
-		err := row.Scan(&a.DeliveryID, &a.Attempt, &a.StartedAt, &ms, &a.StatusCode, &a.Error, &a.Response, &a.Outcome, &a.AfterResend, &a.Probe)
-		a.Duration = time.Duration(ms) * time.Millisecond
-		return a, err
-	})
+	return pgx.CollectRows(rows, scanAttempt)
+}
+
+func scanAttempt(row pgx.CollectableRow) (Attempt, error) {
+	var a Attempt
+	var ms int64
+	err := row.Scan(&a.DeliveryID, &a.Attempt, &a.StartedAt, &ms, &a.StatusCode, &a.Error, &a.Response, &a.Outcome, &a.AfterResend, &a.Probe)
+	a.Duration = time.Duration(ms) * time.Millisecond
+	return a, err
 }
 
 // DeliveryRow is a delivery with the event and endpoint fields lists show.
@@ -641,3 +643,34 @@ func (s *Store) DeliveryCounts(ctx context.Context) (map[string]int, error) {
 	})
 	return counts, err
 }
+
+// Cleanup deletes the events beyond the keep newest and those older than
+// maxAge, with their deliveries and attempts. Jobs of deleted deliveries
+// find nothing when they run and finish without sending.
+func (s *Store) Cleanup(ctx context.Context, keep int, maxAge time.Duration) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM relay_events WHERE created_at < now() - make_interval(secs => $2::float8)
+ OR id <= (SELECT id FROM relay_events ORDER BY id DESC OFFSET $1 LIMIT 1)`, keep, seconds(maxAge))
+	return tag.RowsAffected(), err
+}
+
+// EventAttempts returns the attempts of every delivery of an event, keyed
+// by delivery ID.
+func (s *Store) EventAttempts(ctx context.Context, eventID int64) (map[int64][]Attempt, error) {
+	rows, err := s.pool.Query(ctx, `SELECT a.delivery_id, a.attempt, a.started_at, a.duration_ms, coalesce(a.status_code, 0), coalesce(a.error, ''), coalesce(a.response, ''), a.outcome, a.after_resend, a.probe
+ FROM relay_attempts a JOIN relay_deliveries d ON d.id=a.delivery_id WHERE d.event_id=$1 ORDER BY a.delivery_id, a.attempt`, eventID)
+	if err != nil {
+		return nil, err
+	}
+	as, err := pgx.CollectRows(rows, scanAttempt)
+	if err != nil {
+		return nil, err
+	}
+	byDelivery := map[int64][]Attempt{}
+	for _, a := range as {
+		byDelivery[a.DeliveryID] = append(byDelivery[a.DeliveryID], a)
+	}
+	return byDelivery, nil
+}
+
+// Ping checks that the database answers.
+func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }

@@ -32,10 +32,27 @@ type server struct {
 
 // New returns the API handler for paths under /api/.
 func New(st *store.Store, engine *delivery.Engine, apiKey string, logger *slog.Logger) http.Handler {
+	return newHandler(st, engine, apiKey, logger, false)
+}
+
+// NewPublisher returns an API that can only publish events and read them
+// back: no endpoints, deliveries or secrets. The public demo serves it to
+// producers on its internal network.
+func NewPublisher(st *store.Store, engine *delivery.Engine, apiKey string, logger *slog.Logger) http.Handler {
+	return newHandler(st, engine, apiKey, logger, true)
+}
+
+func newHandler(st *store.Store, engine *delivery.Engine, apiKey string, logger *slog.Logger, publishOnly bool) http.Handler {
 	s := &server{store: st, engine: engine, key: apiKey, logger: logger}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/events", s.createEvent)
 	mux.HandleFunc("GET /api/events/{id}", s.getEvent)
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusNotFound, "no such API route")
+	})
+	if publishOnly {
+		return s.authenticate(mux)
+	}
 	mux.HandleFunc("GET /api/endpoints", s.listEndpoints)
 	mux.HandleFunc("POST /api/endpoints", s.createEndpoint)
 	mux.HandleFunc("PATCH /api/endpoints/{id}", s.updateEndpoint)
@@ -43,9 +60,6 @@ func New(st *store.Store, engine *delivery.Engine, apiKey string, logger *slog.L
 	mux.HandleFunc("GET /api/deliveries", s.listDeliveries)
 	mux.HandleFunc("GET /api/deliveries/{id}", s.getDelivery)
 	mux.HandleFunc("POST /api/deliveries/{id}/resend", s.resend)
-	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
-		writeError(w, http.StatusNotFound, "no such API route")
-	})
 	return s.authenticate(mux)
 }
 

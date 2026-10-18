@@ -238,6 +238,30 @@ func (s *Store) SetEndpointActive(ctx context.Context, id int64, active bool) er
 	return err
 }
 
+// ConfigureEndpoint sets the event types an endpoint receives and, unless
+// secret is empty, replaces its secret, dropping any rotated-out one. It is
+// for endpoints whose secret is agreed outside relay, such as a subscriber
+// configured on both sides.
+func (s *Store) ConfigureEndpoint(ctx context.Context, id int64, eventTypes []string, secret string) error {
+	if len(eventTypes) == 0 || len(eventTypes) > 50 || slices.Contains(eventTypes, "") {
+		return ErrInvalidEndpoint
+	}
+	if secret != "" {
+		if _, err := signing.ParseSecret(secret); err != nil {
+			return err
+		}
+	}
+	tag, err := s.pool.Exec(ctx, `UPDATE relay_endpoints SET event_types = $2,
+ secret = COALESCE(NULLIF($3, ''), secret),
+ previous_secret = CASE WHEN $3 = '' THEN previous_secret END,
+ previous_expires_at = CASE WHEN $3 = '' THEN previous_expires_at END
+ WHERE id = $1`, id, eventTypes, secret)
+	if err == nil && tag.RowsAffected() == 0 {
+		err = ErrNotFound
+	}
+	return err
+}
+
 // RotateSecret gives the endpoint a new secret. For grace the old secret keeps
 // signing too, so receivers can switch over without rejecting deliveries; a
 // zero grace drops it at once. Rotating again during a grace period replaces

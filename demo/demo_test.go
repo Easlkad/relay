@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/Easlkad/relay/internal/testdb"
 	"github.com/Easlkad/relay/signing"
 	"github.com/Easlkad/relay/store"
+	"github.com/Easlkad/relay/web"
 )
 
 type clock struct{ t time.Time }
@@ -136,7 +138,17 @@ func TestSetup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, labels, err := Setup(ctx, st, "http://127.0.0.1:9100/")
+	// Earlier versions subscribed the presets to every type.
+	old, err := st.CreateEndpoint(ctx, "http://127.0.0.1:9100/healthy", []string{"*"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subSecret, err := signing.GenerateSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := Subscriber{URL: "http://pulse:8088/hooks/relay", Secret: subSecret, EventTypes: PulseEventTypes, Label: web.Label{Name: "pulse"}}
+	_, labels, err := Setup(ctx, st, "http://127.0.0.1:9100/", sub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,25 +156,38 @@ func TestSetup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(first) != len(Presets)+1 || len(labels) != len(Presets) {
+	if len(first) != len(Presets)+2 || len(labels) != len(Presets)+1 {
 		t.Fatalf("endpoints %d, labels %d", len(first), len(labels))
 	}
 	for _, ep := range first {
-		if ep.ID == stray.ID {
+		switch {
+		case ep.ID == stray.ID:
 			if ep.Active {
 				t.Fatal("an endpoint outside the demo stayed active")
 			}
-			continue
-		}
-		if !ep.Active || !strings.HasPrefix(ep.URL, "http://127.0.0.1:9100/") || labels[ep.URL].Name == "" {
-			t.Fatalf("demo endpoint %+v", ep)
+		case ep.URL == sub.URL:
+			if !ep.Active || ep.Secret != subSecret || !slices.Equal(ep.EventTypes, PulseEventTypes) || labels[ep.URL].Name != "pulse" {
+				t.Fatalf("subscriber endpoint %+v", ep)
+			}
+		default:
+			if !ep.Active || !strings.HasPrefix(ep.URL, "http://127.0.0.1:9100/") || labels[ep.URL].Name == "" ||
+				!slices.Equal(ep.EventTypes, web.DemoEventTypes) {
+				t.Fatalf("demo endpoint %+v", ep)
+			}
+			if ep.ID == old.ID && ep.Secret != old.Secret {
+				t.Fatal("resubscribing a preset changed its secret")
+			}
 		}
 	}
-	// A restart reuses the endpoints and their secrets, and re-enables them.
-	if err = st.SetEndpointActive(ctx, first[1].ID, false); err != nil {
+	// A restart reuses the endpoints and their secrets, and re-enables them;
+	// a changed subscriber secret is taken over.
+	if err = st.SetEndpointActive(ctx, first[2].ID, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = Setup(ctx, st, "http://127.0.0.1:9100"); err != nil {
+	if sub.Secret, err = signing.GenerateSecret(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = Setup(ctx, st, "http://127.0.0.1:9100", sub); err != nil {
 		t.Fatal(err)
 	}
 	again, err := st.ListEndpoints(ctx)
@@ -170,9 +195,30 @@ func TestSetup(t *testing.T) {
 		t.Fatalf("restart: %d endpoints, %v", len(again), err)
 	}
 	for i := range again {
-		if again[i].Secret != first[i].Secret || again[i].Active != first[i].Active {
+		want := first[i].Secret
+		if again[i].URL == sub.URL {
+			want = sub.Secret
+		}
+		if again[i].Secret != want || again[i].Active != first[i].Active {
 			t.Fatalf("endpoint %d changed on restart", again[i].ID)
 		}
+	}
+	// Without the subscriber, its endpoint is disabled.
+	if _, _, err = Setup(ctx, st, "http://127.0.0.1:9100"); err != nil {
+		t.Fatal(err)
+	}
+	eps, err := st.ListEndpoints(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ep := range eps {
+		if ep.URL == sub.URL && ep.Active {
+			t.Fatal("a removed subscriber stayed active")
+		}
+	}
+	bad := Subscriber{URL: "http://x/", Secret: "", EventTypes: PulseEventTypes}
+	if _, _, err = Setup(ctx, st, "http://127.0.0.1:9100", bad); err == nil {
+		t.Fatal("a subscriber without a secret was accepted")
 	}
 }
 

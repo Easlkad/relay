@@ -47,9 +47,12 @@ const usage = `usage: relay <command> [flags]
          [-max-cooldown 10m] [-rescue 1s] [-keep N] [-max-age D]
   serve [-addr 127.0.0.1:8084] [worker flags]
                                             worker + JSON API (/api/, needs RELAY_API_KEY) + dashboard
-  demo [-addr :8080] [-receiver 127.0.0.1:9100] [worker flags]
+  demo [-addr :8080] [-receiver 127.0.0.1:9100] [-api-addr :8090] [-pulse URL] [worker flags]
                                             public demo: worker + read-only dashboard + five
-                                            in-process receivers (CLIENT_IP_HEADER, SITE_URL)
+                                            in-process receivers (CLIENT_IP_HEADER, SITE_URL);
+                                            -api-addr: publish-only API for internal producers
+                                            (RELAY_API_KEY); -pulse: pulse's incident receiver,
+                                            signed with PULSE_WEBHOOK_SECRET
   receiver -secret whsec_... [-addr :9000] [-fail 0.3] [-slow 0s]
                                             local test receiver that verifies signatures
 
@@ -340,9 +343,20 @@ func demoCmd(ctx context.Context, pool *pgxpool.Pool, st *store.Store, args []st
 	publish := fs.Int("publish-limit", 12, "events one client may send per 10 minutes")
 	resends := fs.Int("resend-limit", 12, "resends one client may make per 10 minutes")
 	maxPending := fs.Int("max-pending", 300, "refuse new events while this many deliveries are pending")
+	apiAddr := fs.String("api-addr", "", "publish-only API listen address for internal producers (needs RELAY_API_KEY); never route it publicly")
+	pulseURL := fs.String("pulse", "", "pulse's incident webhook URL; deliveries are signed with PULSE_WEBHOOK_SECRET")
 	start := engineFlags(fs, demoSettings)
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	key := os.Getenv("RELAY_API_KEY")
+	if *apiAddr != "" && key == "" {
+		return errors.New("demo: -api-addr needs RELAY_API_KEY")
+	}
+	var subs []demo.Subscriber
+	if *pulseURL != "" {
+		subs = append(subs, demo.Subscriber{URL: *pulseURL, Secret: os.Getenv("PULSE_WEBHOOK_SECRET"), EventTypes: demo.PulseEventTypes,
+			Label: web.Label{Name: "pulse", Description: "The status page's incident receiver: checks the signature and shows the delivery next to the incident."}})
 	}
 	// The receivers must not be reachable from outside the container.
 	if host, _, err := net.SplitHostPort(*receiverAddr); err != nil || !net.ParseIP(host).IsLoopback() {
@@ -357,7 +371,7 @@ func demoCmd(ctx context.Context, pool *pgxpool.Pool, st *store.Store, args []st
 	if err != nil {
 		return err
 	}
-	receiver, labels, err := demo.Setup(ctx, st, "http://"+*receiverAddr)
+	receiver, labels, err := demo.Setup(ctx, st, "http://"+*receiverAddr, subs...)
 	if err != nil {
 		return err
 	}
@@ -368,6 +382,20 @@ func demoCmd(ctx context.Context, pool *pgxpool.Pool, st *store.Store, args []st
 		}
 	}()
 	defer receivers.Close()
+	if *apiAddr != "" {
+		apiLn, err := net.Listen("tcp", *apiAddr)
+		if err != nil {
+			return err
+		}
+		producers := newServer(*apiAddr, api.NewPublisher(st, e, key, slog.Default()))
+		go func() {
+			if err := producers.Serve(apiLn); !errors.Is(err, http.ErrServerClosed) {
+				slog.Error("producer API stopped", "err", err)
+			}
+		}()
+		defer producers.Close()
+		slog.Info("producer API listening", "addr", *apiAddr)
+	}
 	window := 10 * time.Minute
 	dashboard := web.New(st, e, slog.Default(), web.Options{Demo: true, Labels: labels,
 		ClientIPHeader: os.Getenv("CLIENT_IP_HEADER"), SiteURL: strings.TrimSuffix(os.Getenv("SITE_URL"), "/"),

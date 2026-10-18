@@ -1,7 +1,7 @@
 // Package demo is relay's public demo: five receivers, each failing in its
 // own fixed way, served in-process on a loopback address, and the endpoints
 // that point at them. Visitors choose what to send, never where: the demo
-// delivers to these receivers only.
+// delivers to these receivers and to subscribers set by the operator only.
 package demo
 
 import (
@@ -10,6 +10,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -70,11 +71,26 @@ func NewReceiver(secrets map[string]string) (*Receiver, error) {
 	return r, nil
 }
 
-// Setup makes sure an active endpoint subscribed to every event type exists
-// for each preset under baseURL, and disables every other endpoint so the
-// demo delivers nowhere else. It returns the receiver for those endpoints
-// and the dashboard's labels for them.
-func Setup(ctx context.Context, st *store.Store, baseURL string) (*Receiver, map[string]web.Label, error) {
+// Subscriber is an endpoint outside the demo that also receives events,
+// such as pulse's incident receiver. Its secret is configured on both
+// sides, so either one can restart without the other.
+type Subscriber struct {
+	URL        string
+	Secret     string // whsec_...
+	EventTypes []string
+	Label      web.Label
+}
+
+// PulseEventTypes are the events pulse publishes when an incident opens,
+// changes severity and resolves.
+var PulseEventTypes = []string{"pulse.incident.opened", "pulse.incident.updated", "pulse.incident.resolved"}
+
+// Setup makes sure an active endpoint exists for each preset under baseURL,
+// subscribed to the event types visitors can send, and one for each
+// subscriber, and disables every other endpoint so the demo delivers
+// nowhere else. It returns the receiver for the preset endpoints and the
+// dashboard's labels.
+func Setup(ctx context.Context, st *store.Store, baseURL string, subs ...Subscriber) (*Receiver, map[string]web.Label, error) {
 	eps, err := st.ListEndpoints(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -83,28 +99,49 @@ func Setup(ctx context.Context, st *store.Store, baseURL string) (*Receiver, map
 	for _, ep := range eps {
 		byURL[ep.URL] = ep
 	}
-	secrets, labels := map[string]string{}, map[string]web.Label{}
-	wanted := map[string]bool{}
-	for _, p := range Presets {
-		url := strings.TrimSuffix(baseURL, "/") + "/" + p.Path
-		wanted[url] = true
+	// ensure makes url's endpoint active with exactly types and, if set,
+	// secret.
+	ensure := func(url string, types []string, secret string) (store.Endpoint, error) {
 		ep, ok := byURL[url]
 		if !ok {
-			created, err := st.CreateEndpoint(ctx, url, []string{"*"})
+			created, err := st.CreateEndpoint(ctx, url, types)
 			if err != nil {
-				return nil, nil, err
+				return ep, err
 			}
 			ep = *created
 		} else if !ep.Active {
-			if err = st.SetEndpointActive(ctx, ep.ID, true); err != nil {
-				return nil, nil, err
+			if err := st.SetEndpointActive(ctx, ep.ID, true); err != nil {
+				return ep, err
 			}
+		}
+		if !slices.Equal(ep.EventTypes, types) || (secret != "" && ep.Secret != secret) {
+			if err := st.ConfigureEndpoint(ctx, ep.ID, types, secret); err != nil {
+				return ep, err
+			}
+		}
+		return ep, nil
+	}
+	secrets, labels := map[string]string{}, map[string]web.Label{}
+	for _, p := range Presets {
+		url := strings.TrimSuffix(baseURL, "/") + "/" + p.Path
+		ep, err := ensure(url, web.DemoEventTypes, "")
+		if err != nil {
+			return nil, nil, err
 		}
 		secrets[p.Path] = ep.Secret
 		labels[url] = web.Label{Name: p.Name, Description: p.Description}
 	}
+	for _, sub := range subs {
+		if sub.Secret == "" {
+			return nil, nil, fmt.Errorf("demo subscriber %s: a secret is required", sub.URL)
+		}
+		if _, err := ensure(sub.URL, sub.EventTypes, sub.Secret); err != nil {
+			return nil, nil, fmt.Errorf("demo subscriber %s: %w", sub.URL, err)
+		}
+		labels[sub.URL] = sub.Label
+	}
 	for _, ep := range eps {
-		if ep.Active && !wanted[ep.URL] {
+		if _, wanted := labels[ep.URL]; ep.Active && !wanted {
 			if err = st.SetEndpointActive(ctx, ep.ID, false); err != nil {
 				return nil, nil, err
 			}

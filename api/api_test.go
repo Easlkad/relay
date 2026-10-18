@@ -221,3 +221,46 @@ func TestEndpointsAndEvents(t *testing.T) {
 }
 
 func itoa(id int64) string { return strconv.FormatInt(id, 10) }
+
+func TestPublisher(t *testing.T) {
+	pool := testdb.New(t, delivery.Migrate)
+	st := store.New(pool)
+	e, err := delivery.New(pool, st, delivery.Config{Logger: quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(NewPublisher(st, e, key, quiet))
+	t.Cleanup(srv.Close)
+
+	var ev Event
+	resp := do(t, srv, call{method: "POST", path: "/api/events", body: `{"type":"pulse.incident.opened","data":{"n":1}}`,
+		header: map[string]string{"Idempotency-Key": "k1"}}, &ev)
+	if resp.StatusCode != http.StatusCreated || ev.ID == "" {
+		t.Fatalf("publish: %d %+v", resp.StatusCode, ev)
+	}
+	var back Event
+	if resp := do(t, srv, call{method: "GET", path: "/api/events/" + ev.ID}, &back); resp.StatusCode != http.StatusOK || back.ID != ev.ID {
+		t.Fatalf("read back: %d %+v", resp.StatusCode, back)
+	}
+	for _, c := range []call{
+		{method: "GET", path: "/api/endpoints"},
+		{method: "POST", path: "/api/endpoints", body: `{"url":"http://10.0.0.1/","event_types":["*"]}`},
+		{method: "PATCH", path: "/api/endpoints/1", body: `{"active":true}`},
+		{method: "POST", path: "/api/endpoints/1/rotate"},
+		{method: "GET", path: "/api/deliveries"},
+		{method: "POST", path: "/api/deliveries/1/resend"},
+	} {
+		if code := status(t, srv, c); code != http.StatusNotFound {
+			t.Fatalf("%s %s on the publisher: %d", c.method, c.path, code)
+		}
+	}
+	req, _ := http.NewRequest("POST", srv.URL+"/api/events", strings.NewReader(`{"type":"x"}`))
+	resp, err = srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("publish without key: %d", resp.StatusCode)
+	}
+}

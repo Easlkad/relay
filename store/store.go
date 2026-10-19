@@ -230,6 +230,17 @@ func (s *Store) ListEndpoints(ctx context.Context) ([]Endpoint, error) {
 	})
 }
 
+// DeleteEndpoint removes an endpoint with its deliveries and their
+// attempts. Jobs of those deliveries find nothing when they run and finish
+// without sending; the events stay, for other endpoints and retention.
+func (s *Store) DeleteEndpoint(ctx context.Context, id int64) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM relay_endpoints WHERE id=$1`, id)
+	if err == nil && tag.RowsAffected() == 0 {
+		err = ErrNotFound
+	}
+	return err
+}
+
 func (s *Store) SetEndpointActive(ctx context.Context, id int64, active bool) error {
 	tag, err := s.pool.Exec(ctx, `UPDATE relay_endpoints SET active=$2 WHERE id=$1`, id, active)
 	if err == nil && tag.RowsAffected() == 0 {
@@ -318,6 +329,10 @@ type NewEvent struct {
 	Data json.RawMessage
 	// IdempotencyKey makes retried submissions return the original event.
 	IdempotencyKey string
+	// Endpoints, unless nil, limits the fan-out to these endpoints, still
+	// only the active ones subscribed to Type: it routes an event to its
+	// owner when every tenant has an endpoint of its own.
+	Endpoints []int64
 }
 
 // envelope is the Standard Webhooks payload shape.
@@ -361,6 +376,24 @@ func collectDeliveries(rows pgx.Rows) ([]Delivery, error) {
 // created is false when the idempotency key matched an earlier event; that
 // event and its deliveries are returned and nothing is enqueued.
 func (s *Store) CreateEvent(ctx context.Context, in NewEvent, enqueue func(context.Context, pgx.Tx, Delivery) error) (ev *Event, deliveries []Delivery, created bool, err error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	defer tx.Rollback(context.Background())
+	if ev, deliveries, created, err = CreateEventTx(ctx, tx, in, enqueue); err != nil {
+		return nil, nil, false, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, nil, false, err
+	}
+	return ev, deliveries, created, nil
+}
+
+// CreateEventTx is CreateEvent inside the caller's transaction, for a
+// producer whose tables share relay's schema: the event then commits or
+// rolls back with the change it reports, a transactional outbox.
+func CreateEventTx(ctx context.Context, tx pgx.Tx, in NewEvent, enqueue func(context.Context, pgx.Tx, Delivery) error) (ev *Event, deliveries []Delivery, created bool, err error) {
 	var data bytes.Buffer
 	if in.Type == "" || json.Compact(&data, in.Data) != nil {
 		return nil, nil, false, ErrInvalidEvent
@@ -375,26 +408,20 @@ func (s *Store) CreateEvent(ctx context.Context, in NewEvent, enqueue func(conte
 	if in.IdempotencyKey != "" {
 		key = &in.IdempotencyKey
 	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	defer tx.Rollback(context.Background())
 	// A concurrent insert with the same key waits here for the other
 	// transaction and then returns no row instead of failing.
 	ev, err = scanEvent(tx.QueryRow(ctx, `INSERT INTO relay_events(public_id, type, body, idempotency_key, request_hash, created_at)
  VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (idempotency_key) DO NOTHING RETURNING `+eventColumns,
 		"evt_"+rand.Text(), in.Type, string(body), key, hash[:], now))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return s.existingEvent(ctx, tx, in.IdempotencyKey, hash[:])
+		return existingEvent(ctx, tx, in.IdempotencyKey, hash[:])
 	}
 	if err != nil {
 		return nil, nil, false, err
 	}
 	rows, err := tx.Query(ctx, `INSERT INTO relay_deliveries(event_id, endpoint_id)
  SELECT $1, id FROM relay_endpoints WHERE active AND ($2 = ANY(event_types) OR '*' = ANY(event_types))
- ORDER BY id RETURNING `+deliveryColumns, ev.ID, ev.Type)
+ AND ($3::bigint[] IS NULL OR id = ANY($3)) ORDER BY id RETURNING `+deliveryColumns, ev.ID, ev.Type, in.Endpoints)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -406,13 +433,10 @@ func (s *Store) CreateEvent(ctx context.Context, in NewEvent, enqueue func(conte
 			return nil, nil, false, err
 		}
 	}
-	if err = tx.Commit(ctx); err != nil {
-		return nil, nil, false, err
-	}
 	return ev, deliveries, true, nil
 }
 
-func (s *Store) existingEvent(ctx context.Context, tx pgx.Tx, key string, hash []byte) (*Event, []Delivery, bool, error) {
+func existingEvent(ctx context.Context, tx pgx.Tx, key string, hash []byte) (*Event, []Delivery, bool, error) {
 	ev := new(Event)
 	var body string
 	var stored []byte

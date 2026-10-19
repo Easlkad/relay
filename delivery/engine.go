@@ -189,6 +189,15 @@ func (e *Engine) Publish(ctx context.Context, in store.NewEvent) (*store.Event, 
 	})
 }
 
+// PublishTx is Publish inside the caller's transaction, which must write
+// to the engine's schema: the event commits or rolls back with the change
+// it reports.
+func (e *Engine) PublishTx(ctx context.Context, tx pgx.Tx, in store.NewEvent) (*store.Event, []store.Delivery, bool, error) {
+	return store.CreateEventTx(ctx, tx, in, func(ctx context.Context, tx pgx.Tx, d store.Delivery) error {
+		return e.enqueue(ctx, tx, d.ID, 1, time.Time{}, "")
+	})
+}
+
 // Resend puts a dead delivery back in the queue with a fresh retry budget.
 func (e *Engine) Resend(ctx context.Context, deliveryID int64) (*store.Delivery, error) {
 	return e.store.Resend(ctx, deliveryID, func(ctx context.Context, tx pgx.Tx, attempt int) error {

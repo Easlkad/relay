@@ -416,3 +416,86 @@ func TestDisabledEndpointDeadLetters(t *testing.T) {
 		t.Fatalf("delivery = %+v, requests = %d", target.Delivery, rcv.requests())
 	}
 }
+
+// An event can be routed to chosen endpoints, published inside the
+// producer's transaction, and outlive an endpoint deleted with its
+// deliveries.
+func TestTargetedPublishInProducerTx(t *testing.T) {
+	pool := testPool(t)
+	st := store.New(pool)
+	e := testEngine(t, pool, fastPolicy(1))
+	ctx := context.Background()
+	a := endpoint(t, st, "http://a.invalid", "*")
+	b := endpoint(t, st, "http://b.invalid", "order.paid")
+	endpoint(t, st, "http://c.invalid", "*")
+	d := endpoint(t, st, "http://d.invalid", "order.refunded")
+	if _, err := pool.Exec(ctx, `CREATE TABLE orders (id int PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	publishWithOrder := func(id int, endpoints []int64, commit bool) []store.Delivery {
+		t.Helper()
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		if _, err = tx.Exec(ctx, `INSERT INTO orders VALUES ($1)`, id); err != nil {
+			t.Fatal(err)
+		}
+		_, ds, _, err := e.PublishTx(ctx, tx, store.NewEvent{Type: "order.paid", Data: json.RawMessage(`{}`), Endpoints: endpoints})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if commit {
+			if err = tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return ds
+	}
+	if ds := publishWithOrder(1, []int64{a.ID}, true); len(ds) != 1 || ds[0].EndpointID != a.ID {
+		t.Fatalf("routed to a: %+v", ds)
+	}
+	// This one rolls back.
+	if ds := publishWithOrder(2, []int64{b.ID}, false); len(ds) != 1 {
+		t.Fatalf("routed to b: %+v", ds)
+	}
+	// An endpoint not subscribed to the type gets nothing even if named.
+	if ds := publishWithOrder(3, []int64{d.ID}, true); len(ds) != 0 {
+		t.Fatalf("routed nowhere: %+v", ds)
+	}
+	var events, deliveries, jobs int
+	count := func() {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM relay_events), (SELECT count(*) FROM relay_deliveries), (SELECT count(*) FROM conveyor_jobs)`).Scan(&events, &deliveries, &jobs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The rolled back order took its event, delivery and job with it.
+	if count(); events != 2 || deliveries != 1 || jobs != 1 {
+		t.Fatalf("events=%d deliveries=%d jobs=%d", events, deliveries, jobs)
+	}
+	if err := st.DeleteEndpoint(ctx, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteEndpoint(ctx, a.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("second delete: %v", err)
+	}
+	if count(); events != 2 || deliveries != 0 {
+		t.Fatalf("after delete: events=%d deliveries=%d", events, deliveries)
+	}
+	// The orphaned job finds nothing and sends nothing.
+	run(t, e)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		var left int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM conveyor_jobs WHERE state NOT IN ('completed', 'discarded', 'cancelled')`).Scan(&left); err != nil {
+			t.Fatal(err)
+		}
+		if left == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d jobs left", left)
+		}
+	}
+}

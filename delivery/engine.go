@@ -14,7 +14,7 @@ import (
 	"math/rand/v2"
 	"time"
 
-	"conveyor"
+	"github.com/Easlkad/conveyor"
 	"github.com/Easlkad/relay/store"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"

@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"conveyor"
+	"github.com/Easlkad/conveyor"
 	"github.com/Easlkad/relay/internal/testdb"
 	"github.com/Easlkad/relay/store"
 	"github.com/Easlkad/relay/verify"

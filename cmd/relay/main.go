@@ -22,7 +22,7 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"conveyor"
+	"github.com/Easlkad/conveyor"
 	"github.com/Easlkad/relay/api"
 	"github.com/Easlkad/relay/delivery"
 	"github.com/Easlkad/relay/demo"
